@@ -138,6 +138,7 @@ type JobDef struct {
 	Schedule    string          // cron 表达式
 	WithSeconds bool            // true => 6 段 cron（含秒），false => 5 段
 	Enabled     bool            // 是否启用
+	Singleton   bool            // true => 防重叠：上一次未完成时跳过本次触发，结束后补跑一次
 	Func        string          // Type=="func" 时对应的函数名
 	HTTP        HTTPConfig      // Type=="http" 时的请求配置
 	Shell       ShellConfig     // Type=="shell" 时的命令配置
@@ -152,6 +153,7 @@ jobstore.JobDef{
 	Type: jobstore.JobTypeFunc,
 	Schedule: "0 0 * * *", WithSeconds: false,
 	Enabled: true, Func: "sayHello",
+	// Singleton: true, // 可选：任务执行超过调度间隔时防止重叠执行
 }
 ```
 

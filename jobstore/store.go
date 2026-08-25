@@ -91,6 +91,7 @@ type JobDef struct {
 	Schedule    string      `json:"schedule"`            // cron expression
 	WithSeconds bool        `json:"withSeconds"`         // true => 6-field cron (with seconds)
 	Enabled     bool        `json:"enabled"`             //
+	Singleton   bool        `json:"singleton,omitempty"` // true => runs never overlap: a trigger arriving while the job is still running is skipped, and one catch-up run happens right after
 	Func        string      `json:"func,omitempty"`      // used when Type == "func"
 	FuncParam   Map         `json:"funcParam,omitempty"` // per-job params passed to the func task
 	HTTP        HTTPConfig  `json:"http"`                // used when Type == "http"

@@ -338,6 +338,7 @@
       <div class="checks">
         <label><input type="checkbox" id="fWithSeconds" checked> 含秒（6 段 cron）</label>
         <label><input type="checkbox" id="fEnabled" checked> 启用</label>
+        <label><input type="checkbox" id="fSingleton" title="上一次未完成时跳过本次触发，结束后补跑一次"> 防重叠执行</label>
       </div>
       <div id="funcGroup">
         <label>函数名
@@ -490,7 +491,7 @@ function row(j) {
   return '<tr class="' + (j.enabled ? '' : 'disabled-row') + '">'
     + '<td><div class="job-name">' + esc(j.name) + '</div><div class="job-id">' + esc(j.id) + '</div></td>'
     + '<td>' + typeCell(j) + '</td>'
-    + '<td>' + esc(j.schedule) + (j.withSeconds ? '<span class="tag">含秒</span>' : '') + '</td>'
+    + '<td>' + esc(j.schedule) + (j.withSeconds ? '<span class="tag">含秒</span>' : '') + (j.singleton ? '<span class="tag">防重叠</span>' : '') + '</td>'
     + '<td>' + lastCell(j.last_execution) + '</td>'
     + '<td>' + resultCell(j.last_execution) + '</td>'
     + '<td><label class="switch"><input type="checkbox" data-action="toggle" data-id="' + esc(j.id) + '"'
@@ -594,6 +595,7 @@ function openModal(job) {
   $('#fSchedule').value = job ? job.schedule : '*/10 * * * * *';
   $('#fWithSeconds').checked = job ? job.withSeconds : true;
   $('#fEnabled').checked = job ? job.enabled : true;
+  $('#fSingleton').checked = job ? !!job.singleton : false;
   $('#fFunc').value = job ? (job.func || '') : '';
   $('#fFuncParam').value = job && job.funcParam ? JSON.stringify(job.funcParam, null, 2) : '';
   const h = (job && job.http) || {};
@@ -630,7 +632,8 @@ function jobFromForm() {
     type: type,
     schedule: schedule,
     withSeconds: $('#fWithSeconds').checked,
-    enabled: $('#fEnabled').checked
+    enabled: $('#fEnabled').checked,
+    singleton: $('#fSingleton').checked
   };
   if (type === 'func') {
     const fn = $('#fFunc').value.trim();

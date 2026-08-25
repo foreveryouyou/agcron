@@ -22,6 +22,7 @@ type localEntry struct {
 	uid         uuid.UUID
 	schedule    string
 	withSeconds bool
+	singleton   bool
 }
 
 // Scheduler wraps a gocron scheduler plus a reconciler loop.
@@ -99,7 +100,7 @@ func (s *Scheduler) reconcile() {
 			s.add(id, d)
 			continue
 		}
-		if entry.schedule != d.Schedule || entry.withSeconds != d.WithSeconds {
+		if entry.schedule != d.Schedule || entry.withSeconds != d.WithSeconds || entry.singleton != d.Singleton {
 			if err := s.gocron.RemoveJob(entry.uid); err != nil {
 				s.log.Errorf("[reconcile] remove %s error: %v", id, err)
 			}
@@ -133,17 +134,24 @@ func (s *Scheduler) add(id string, d jobstore.JobDef) {
 	task := gocron.NewTask(func() {
 		s.exec.Run(context.Background(), id)
 	})
+	opts := []gocron.JobOption{
+		gocron.WithName(d.Name),
+		gocron.WithTags(id),
+	}
+	if d.Singleton {
+		// 防重叠:上一次未完成时跳过本次触发,上一次结束后立即补跑一次
+		opts = append(opts, gocron.WithSingletonMode(gocron.LimitModeReschedule))
+	}
 	job, err := s.gocron.NewJob(
 		gocron.CronJob(d.Schedule, d.WithSeconds),
 		task,
-		gocron.WithName(d.Name),
-		gocron.WithTags(id),
+		opts...,
 	)
 	if err != nil {
 		s.log.Errorf("[reconcile] add job %s error: %v", id, err)
 		return
 	}
-	s.local[id] = localEntry{uid: job.ID(), schedule: d.Schedule, withSeconds: d.WithSeconds}
+	s.local[id] = localEntry{uid: job.ID(), schedule: d.Schedule, withSeconds: d.WithSeconds, singleton: d.Singleton}
 	s.log.Infof("[reconcile] added job %q (%s, seconds=%v) -> %s", d.Name, d.Schedule, d.WithSeconds, job.ID())
 }
 
