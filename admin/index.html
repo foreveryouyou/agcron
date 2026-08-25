@@ -54,6 +54,17 @@
   .toolbar-right { display: flex; align-items: center; gap: 14px; }
   .auto-refresh { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
   .auto-refresh .muted { font-size: 13px; }
+  #refreshInterval {
+    width: 52px;
+    padding: 3px 6px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 13px;
+    font-family: inherit;
+    text-align: center;
+    outline: none;
+  }
+  #refreshInterval:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(79, 110, 247, .12); }
 
   .btn {
     border: 1px solid var(--border);
@@ -277,6 +288,8 @@
       <span class="auto-refresh">
         <label class="switch"><input type="checkbox" id="autoRefresh" checked><span class="slider"></span></label>
         <span class="muted">自动刷新</span>
+        <input type="number" id="refreshInterval" min="2" step="1" value="3" title="自动刷新间隔（秒），最小 2 秒">
+        <span class="muted">秒</span>
       </span>
       <button class="btn primary" id="newJob">+ 新建任务</button>
     </div>
@@ -685,20 +698,36 @@ $('#jobForm').addEventListener('submit', async ev => {
 
 let refreshTimer = null;
 
+// 读取自定义刷新间隔(秒),最小 2 秒,非法输入回退为默认 3 秒
+function refreshIntervalMs() {
+  const raw = parseInt($('#refreshInterval').value, 10);
+  const secs = Math.max(2, isNaN(raw) ? 3 : raw);
+  $('#refreshInterval').value = secs; // 规范化显示(如 0/1 会被钳制为 2)
+  return secs * 1000;
+}
+
 function startAutoRefresh() {
   if (refreshTimer) return;
-  refreshTimer = setInterval(refresh, 3000);
+  refreshTimer = setInterval(refresh, refreshIntervalMs());
 }
 
 function stopAutoRefresh() {
   if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
 }
 
+$('#refreshInterval').addEventListener('change', () => {
+  if ($('#autoRefresh').checked) {
+    stopAutoRefresh();
+    startAutoRefresh();
+    toast('自动刷新间隔已更新为 ' + refreshIntervalMs() / 1000 + ' 秒', 'success');
+  }
+});
+
 $('#autoRefresh').addEventListener('change', e => {
   if (e.target.checked) {
     startAutoRefresh();
     refresh();
-    toast('已开启自动刷新', 'success');
+    toast('已开启自动刷新，间隔 ' + refreshIntervalMs() / 1000 + ' 秒', 'success');
   } else {
     stopAutoRefresh();
     toast('已暂停自动刷新');
