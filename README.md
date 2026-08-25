@@ -85,11 +85,12 @@ func main() {
 		log.Fatal(err)
 	}
 
-	eng.Start()
-	defer eng.Stop()
+	// 同时监听 ctx 取消与默认退出信号(SIGINT/SIGTERM/SIGQUIT),收到后自动优雅停止
+	eng.Start(context.Background())
+	defer eng.Stop() // 幂等,可安全重复调用
 
-	// 阻塞运行...
-	select {}
+	// 阻塞运行,收到退出信号后引擎优雅停止并关闭 Done,进程即可退出
+	<-eng.Done()
 }
 ```
 
@@ -119,6 +120,7 @@ func main() {
 | ------------------------ | ------------------------------------------------ |
 | `Start()`                | 启动调度器，并按需启动 Admin 服务                |
 | `Stop()`                 | 停止调度器、释放领导锁、关闭 Redis               |
+| `Done()`                 | 返回一个 channel，引擎完全停止后会被关闭，可用于阻塞等待退出 |
 | `Store()`                | 返回底层任务存储，便于直接读写                   |
 | `Mux()`                  | 返回 Admin HTTP handler，便于挂载到自己的 server |
 | `RegisterFunc(name, fn)` | 按名称注册 / 替换 Go 函数任务                    |
@@ -305,8 +307,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	eng.Start()
-	defer eng.Stop()
+	// 同时监听 ctx 取消与默认退出信号,收到后自动优雅停止
+	eng.Start(context.Background())
+	defer eng.Stop() // 幂等,可安全重复调用
 
 	s := g.Server()
 	// Mux() 内部已按 "/agcron" 前缀注册完整路径路由,

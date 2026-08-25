@@ -12,8 +12,9 @@
 //		Seed:       []jobstore.JobDef{ /* ... */ },
 //	})
 //	if err != nil { log.Fatal(err) }
-//	eng.Start()
-//	defer eng.Stop()
+//	// 同时监听 ctx 取消与默认退出信号,收到后自动优雅停止
+//	eng.Start(ctx)
+//	defer eng.Stop() // 幂等,可安全重复调用
 package agcron
 
 import (
@@ -21,7 +22,10 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -51,6 +55,14 @@ type Config struct {
 	Logger      logx.Logger           // optional custom logger; nil uses logx.Default
 }
 
+// DefaultStopSignals are watched by Start when it receives a non-nil but
+// empty signals slice. SIGKILL is intentionally absent: it cannot be caught.
+var DefaultStopSignals = []os.Signal{
+	syscall.SIGINT,
+	syscall.SIGTERM,
+	syscall.SIGQUIT,
+}
+
 // Engine ties together the store, executor, elector and scheduler.
 type Engine struct {
 	cfg     Config
@@ -61,6 +73,10 @@ type Engine struct {
 	sched   *scheduler.Scheduler
 	admin   *admin.API
 	log     logx.Logger
+
+	stopOnce   sync.Once
+	signalStop context.CancelFunc
+	done       chan struct{} // closed once Stop completes; see Done
 }
 
 // New constructs and wires up an Engine. It pings Redis and, if Seed is
@@ -109,6 +125,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		sched:   sched,
 		admin:   api,
 		log:     lg,
+		done:    make(chan struct{}),
 	}
 
 	if len(cfg.Seed) > 0 {
@@ -120,7 +137,13 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 }
 
 // Start begins scheduling and, if configured, serves the admin API.
-func (e *Engine) Start() {
+// The engine stops gracefully when ctx is canceled or a watched signal is
+// received (whichever comes first). If signals is nil or empty,
+// DefaultStopSignals (SIGINT/SIGTERM/SIGQUIT) are watched; otherwise the
+// given signals are watched.
+//
+// ctx must be non-nil. Start should be called exactly once per Engine.
+func (e *Engine) Start(ctx context.Context, signals ...os.Signal) {
 	e.sched.Start()
 	if e.cfg.AdminAddr != "" {
 		go func() {
@@ -130,14 +153,48 @@ func (e *Engine) Start() {
 			}
 		}()
 	}
+	e.watchStopSignals(ctx, signals)
+}
+
+// watchStopSignals stops the engine when ctx is canceled or a watched signal
+// is received. See Start for the signals semantics.
+func (e *Engine) watchStopSignals(ctx context.Context, signals []os.Signal) {
+	if len(signals) == 0 {
+		signals = DefaultStopSignals
+	}
+	sigCtx, stop := signal.NotifyContext(context.Background(), signals...)
+	e.signalStop = stop
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-sigCtx.Done():
+		}
+		e.Stop()
+	}()
 }
 
 // Stop shuts the scheduler down, releases the leadership lock and closes Redis.
+// It is safe to call multiple times; only the first call has any effect.
 func (e *Engine) Stop() {
-	e.sched.Stop()
-	e.elector.Close()
-	_ = e.rdb.Close()
+	e.stopOnce.Do(func() {
+		e.log.Infof("[%s] stopping engine", e.cfg.InstanceID)
+		if e.signalStop != nil {
+			e.signalStop()
+		}
+		e.sched.Stop()
+		e.elector.Close()
+		_ = e.rdb.Close()
+		close(e.done)
+	})
 }
+
+// Done returns a channel that is closed once the engine has fully stopped
+// (graceful shutdown finished, leadership released, Redis closed). Block on
+// it instead of select {} so the process can exit after a stop signal:
+//
+//	eng.Start(context.Background())
+//	<-eng.Done()
+func (e *Engine) Done() <-chan struct{} { return e.done }
 
 // Store returns the underlying job store for direct read/write access.
 func (e *Engine) Store() jobstore.Store { return e.store }

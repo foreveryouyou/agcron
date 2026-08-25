@@ -8,8 +8,6 @@ import (
 	"context"
 	"log"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/foreveryouyou/agcron"
@@ -50,14 +48,10 @@ func main() {
 		log.Fatalf("start engine failed: %v", err)
 	}
 
-	eng.Start()
+	// 同时监听 ctx 取消与默认退出信号,收到信号后库内部自动优雅停止
+	eng.Start(context.Background())
 	log.Printf("[%s] started; admin on :8080", instID)
-
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
-	log.Printf("[%s] shutting down", instID)
-	eng.Stop()
+	<-eng.Done() // block until the engine stops on shutdown signals; allows Ctrl+C to exit
 }
 
 func envOr(key, def string) string {
