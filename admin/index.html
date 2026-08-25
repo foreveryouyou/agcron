@@ -393,10 +393,14 @@ let jobs = [];
 let editingId = null;
 let funcNames = []; // registered Go-function names, offered by the func dropdown
 
+// 统一格式 YYYY-MM-DD HH:mm:ss(本地时区),避免 toLocaleString 在不同环境下的输出差异
 function fmtTime(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
-  return isNaN(d) ? '—' : d.toLocaleString();
+  if (isNaN(d)) return '—';
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+       + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
 function badge(cls, text) { return `<span class="badge ${cls}">${esc(text)}</span>`; }
@@ -426,8 +430,8 @@ function toast(msg, type = 'info') {
 
 function execTitle(ex) {
   const lines = [];
-  if (ex.started_at) lines.push('开始: ' + ex.started_at);
-  if (ex.finished_at) lines.push('结束: ' + ex.finished_at);
+  if (ex.started_at) lines.push('开始: ' + fmtTime(ex.started_at));
+  if (ex.finished_at) lines.push('结束: ' + fmtTime(ex.finished_at));
   if (ex.instance) lines.push('实例: ' + ex.instance);
   lines.push('结果: ' + (ex.success ? '成功' : '失败'));
   if (ex.http_status) lines.push('HTTP 状态: ' + ex.http_status);

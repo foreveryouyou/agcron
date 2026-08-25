@@ -85,16 +85,16 @@ type ShellConfig struct {
 // JobDef is the shared, cluster-wide definition of a scheduled job.
 // It lives in the store so every instance converges to the same set.
 type JobDef struct {
-	ID          string       `json:"id"`
-	Name        string       `json:"name"`                // task name
-	Type        JobType      `json:"type"`                // "func", "http" or "shell"
-	Schedule    string       `json:"schedule"`            // cron expression
-	WithSeconds bool         `json:"withSeconds"`         // true => 6-field cron (with seconds)
-	Enabled     bool         `json:"enabled"`             //
-	Func        string       `json:"func,omitempty"`      // used when Type == "func"
-	FuncParam   Map          `json:"funcParam,omitempty"` // per-job params passed to the func task
-	HTTP        HTTPConfig   `json:"http"`                // used when Type == "http"
-	Shell       ShellConfig  `json:"shell"`               // used when Type == "shell"
+	ID          string      `json:"id"`
+	Name        string      `json:"name"`                // task name
+	Type        JobType     `json:"type"`                // "func", "http" or "shell"
+	Schedule    string      `json:"schedule"`            // cron expression
+	WithSeconds bool        `json:"withSeconds"`         // true => 6-field cron (with seconds)
+	Enabled     bool        `json:"enabled"`             //
+	Func        string      `json:"func,omitempty"`      // used when Type == "func"
+	FuncParam   Map         `json:"funcParam,omitempty"` // per-job params passed to the func task
+	HTTP        HTTPConfig  `json:"http"`                // used when Type == "http"
+	Shell       ShellConfig `json:"shell"`               // used when Type == "shell"
 }
 
 // RedisStore is the default, Redis-backed implementation of Store.
