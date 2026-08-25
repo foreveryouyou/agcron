@@ -101,7 +101,9 @@ func main() {
 | 字段         | 说明                                                         |
 | ------------ | ------------------------------------------------------------ |
 | `RedisAddr`  | Redis 地址，如 `localhost:6379`                              |
+| `RedisDb`    | Redis DB 编号，`<=0` 表示默认 DB 0                           |
 | `RedisPass`  | Redis 密码，可为空                                           |
+| `RedisUser`  | Redis 用户名，可为空（ACL 服务端需要时填写）                 |
 | `InstanceID` | 进程唯一标识，默认取主机名                                   |
 | `ElectorKey` | 领导者选举使用的 Redis key，默认 `{KeyPrefix}:leader`        |
 | `ElectorTTL` | 领导者锁 TTL，`<=0` 表示 10s                                 |

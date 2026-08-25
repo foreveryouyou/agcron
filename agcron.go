@@ -6,7 +6,7 @@
 // Minimal usage:
 //
 //	eng, err := agcron.New(ctx, agcron.Config{
-//		RedisAddr:  "localhost:6379",
+//		RedisAddr: "localhost:6379",
 //		InstanceID: "node-1",
 //		Funcs:      agcron.FuncRegistry{"sayHello": sayHello},
 //		Seed:       []jobstore.JobDef{ /* ... */ },
@@ -41,7 +41,9 @@ import (
 // Config configures an Engine.
 type Config struct {
 	RedisAddr   string                // Redis address, e.g. "localhost:6379"
+	RedisDb     int                   // Redis DB number; <=0 means the default DB 0
 	RedisPass   string                // Redis password (may be empty)
+	RedisUser   string                // Redis username (may be empty; for ACL-enabled servers)
 	RedisPrefix string                // Redis key prefix; defaults to "cron", avoids collisions when sharing one Redis DB
 	InstanceID  string                // unique per process; defaults to hostname
 	ElectorKey  string                // Redis key used for leader election
@@ -98,7 +100,12 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 	lg := logx.With(cfg.Logger)
 
-	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, Password: cfg.RedisPass})
+	rdb := redis.NewClient(&redis.Options{
+		Addr:     cfg.RedisAddr,
+		DB:       cfg.RedisDb,
+		Password: cfg.RedisPass,
+		Username: cfg.RedisUser,
+	})
 	if err := rdb.Ping(ctx).Err(); err != nil {
 		return nil, fmt.Errorf("redis ping failed: %w", err)
 	}
