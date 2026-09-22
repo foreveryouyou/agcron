@@ -703,6 +703,30 @@ $('#jobForm').addEventListener('submit', async ev => {
   }
 });
 
+/* ---------- 自动刷新偏好（localStorage 持久化） ---------- */
+
+const LS_AUTO_REFRESH = 'agcron.autoRefresh';
+const LS_REFRESH_SECS = 'agcron.refreshIntervalSecs';
+
+// 恢复上次选择的开关与间隔；localStorage 不可用（隐私模式等）时静默沿用 HTML 默认值
+function loadRefreshPrefs() {
+  try {
+    const on = localStorage.getItem(LS_AUTO_REFRESH);
+    if (on !== null) $('#autoRefresh').checked = on === '1';
+    const secs = parseInt(localStorage.getItem(LS_REFRESH_SECS), 10);
+    if (!isNaN(secs)) $('#refreshInterval').value = Math.max(2, secs);
+  } catch (e) { /* 忽略：读不到就用默认值 */ }
+}
+
+// 保存偏好。内部调用 refreshIntervalMs()，它会把输入框规范化为最终生效值（最小 2 秒），
+// 因此 localStorage 里存的一定是合法值，而不是用户刚敲进去的中间状态。
+function saveRefreshPrefs() {
+  try {
+    localStorage.setItem(LS_AUTO_REFRESH, $('#autoRefresh').checked ? '1' : '0');
+    localStorage.setItem(LS_REFRESH_SECS, String(refreshIntervalMs() / 1000));
+  } catch (e) { /* 忽略：写不进去不影响页面功能 */ }
+}
+
 let refreshTimer = null;
 
 // 读取自定义刷新间隔(秒),最小 2 秒,非法输入回退为默认 3 秒
@@ -723,6 +747,7 @@ function stopAutoRefresh() {
 }
 
 $('#refreshInterval').addEventListener('change', () => {
+  saveRefreshPrefs(); // 无论自动刷新是否开启都记住间隔
   if ($('#autoRefresh').checked) {
     stopAutoRefresh();
     startAutoRefresh();
@@ -731,6 +756,7 @@ $('#refreshInterval').addEventListener('change', () => {
 });
 
 $('#autoRefresh').addEventListener('change', e => {
+  saveRefreshPrefs();
   if (e.target.checked) {
     startAutoRefresh();
     refresh();
@@ -741,8 +767,9 @@ $('#autoRefresh').addEventListener('change', e => {
   }
 });
 
+loadRefreshPrefs(); // 先恢复上次偏好，再决定是否启动定时器
 refresh();
-startAutoRefresh();
+if ($('#autoRefresh').checked) startAutoRefresh();
 </script>
 </body>
 </html>
