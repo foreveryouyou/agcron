@@ -160,11 +160,26 @@ func (s *Scheduler) add(id string, d jobstore.JobDef) {
 // manual runs and returns false when the job does not exist in the store.
 // Unlike scheduled runs, a manual run executes the job even when it is
 // disabled (paused).
+//
+// The run is started asynchronously: this method returns as soon as the run
+// has been launched, so a long-running job never blocks the admin HTTP request
+// (which used to hang for the whole job duration). The execution runs on a
+// context detached from ctx, because the request context is cancelled the
+// moment the HTTP handler returns and would otherwise abort the job instantly.
 func (s *Scheduler) RunNow(ctx context.Context, id string) bool {
 	if _, ok, err := s.store.Get(ctx, id); err != nil || !ok {
 		return false
 	}
-	s.exec.ForceRun(ctx, id)
+	runCtx := context.WithoutCancel(ctx) // keep ctx values, drop its cancellation/deadline
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				// a panic in user code would otherwise crash the whole process
+				s.log.Errorf("[runnow] job %s panicked: %v", id, r)
+			}
+		}()
+		s.exec.ForceRun(runCtx, id)
+	}()
 	return true
 }
 
