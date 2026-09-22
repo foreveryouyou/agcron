@@ -48,6 +48,7 @@ func main() {
 		log.Fatalf("migrate mysql store failed: %v", err)
 	}
 
+	adminAddr := envOr("ADMIN_ADDR", ":8080")
 	eng, err := agcron.New(ctx, agcron.Config{
 		InstanceID:  instID,
 		RedisAddr:   envOr("REDIS_ADDR", "localhost:6379"),
@@ -57,7 +58,7 @@ func main() {
 		ElectorTTL:  10 * time.Second,
 		Reconcile:   5 * time.Second,
 		Store:       store, // custom store replaces the default Redis store
-		AdminAddr:   ":8081",
+		AdminAddr:   adminAddr,
 		AdminPrefix: "/agcron",
 		Funcs: executor.FuncRegistry{
 			"sayHello": func(ctx context.Context, j jobstore.JobDef) (string, error) {
@@ -83,7 +84,7 @@ func main() {
 
 	// 同时监听 ctx 取消与默认退出信号,收到信号后库内部自动优雅停止
 	eng.Start(context.Background())
-	log.Printf("[%s] started with mysql store; admin on :8081", instID)
+	log.Printf("[%s] started with mysql store; admin on %s", instID, adminAddr)
 	<-eng.Done() // block until the engine stops on shutdown signals; allows Ctrl+C to exit
 }
 

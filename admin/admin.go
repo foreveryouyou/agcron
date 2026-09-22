@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/foreveryouyou/agcron/elector"
@@ -112,17 +113,26 @@ func (a *API) Mux() http.Handler {
 	return mux
 }
 
+// status reports the instance identity, leadership and (by default) every job.
+//
+// Pass ?with_jobs=0 to skip the job map: the UI does that on every poll and
+// fetches its current page from GET /api/jobs instead, so a large job set no
+// longer forces a full read plus one LastExecution lookup per job on each
+// refresh. Omitting the parameter keeps the original behaviour.
 func (a *API) status(w http.ResponseWriter, r *http.Request) {
-	defs, _ := a.store.List(r.Context())
-	jobs := make(map[string]jobView, len(defs))
-	for id, d := range defs {
-		jobs[id] = a.withExec(r.Context(), d)
-	}
-	writeJSON(w, 200, map[string]any{
+	resp := map[string]any{
 		"instance_id": a.instID,
 		"is_leader":   a.elector.IsLeaderNow(),
-		"jobs":        jobs,
-	})
+	}
+	if r.URL.Query().Get("with_jobs") != "0" {
+		defs, _ := a.store.List(r.Context())
+		jobs := make(map[string]jobView, len(defs))
+		for id, d := range defs {
+			jobs[id] = a.withExec(r.Context(), d)
+		}
+		resp["jobs"] = jobs
+	}
+	writeJSON(w, 200, resp)
 }
 
 // echo is a self-contained HTTP target the http-type demo job calls.
@@ -150,15 +160,20 @@ func (a *API) funcsHandler(w http.ResponseWriter, r *http.Request) {
 func (a *API) jobs(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		defs, err := a.store.List(r.Context())
+		// jobstore.AsPager picks the store's own paging implementation when it
+		// has one (e.g. mysqlstore pushes LIMIT/OFFSET into SQL) and otherwise
+		// falls back to listing everything in memory. The admin layer stays
+		// unaware of which path is taken.
+		res, err := jobstore.AsPager(a.store).ListPage(r.Context(), listOptions(r))
 		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		jobs := make([]jobView, 0, len(defs))
-		for _, d := range defs {
+		jobs := make([]jobView, 0, len(res.Jobs))
+		for _, d := range res.Jobs {
 			jobs = append(jobs, a.withExec(r.Context(), d))
 		}
+		writeTotalCount(w, res.Total)
 		writeJSON(w, 200, jobs)
 	case http.MethodPost:
 		var d jobstore.JobDef
@@ -193,7 +208,7 @@ func (a *API) jobs(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) jobByID(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, a.prefix+"/api/jobs/")
-	jobID := strings.SplitN(id, "/", 2)[0]
+	jobID, _, _ := strings.Cut(id, "/")
 	if jobID == "" {
 		w.WriteHeader(404)
 		return
@@ -272,6 +287,40 @@ func (a *API) setEnabled(w http.ResponseWriter, r *http.Request, id string, enab
 		return
 	}
 	writeJSON(w, 200, d)
+}
+
+// listOptions parses the list endpoint's paging / filter / sort parameters:
+//
+//	limit   max items to return; absent or <=0 means "no limit", i.e. a plain
+//	        full list, so callers that never pass it keep the original
+//	        behaviour. Values above jobstore.MaxPageSize are truncated.
+//	offset  items to skip, default 0.
+//	q       keyword matched case-insensitively against job id and name.
+//	sort    "name" (default) or "id".
+//	order   "asc" (default) or "desc".
+func listOptions(r *http.Request) jobstore.ListOptions {
+	q := r.URL.Query()
+	opts := jobstore.ListOptions{
+		Query:  q.Get("q"),
+		SortBy: q.Get("sort"),
+		Desc:   strings.EqualFold(q.Get("order"), "desc"),
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil {
+		opts.Limit = n
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(q.Get("offset"))); err == nil {
+		opts.Offset = n
+	}
+	return opts.Normalize()
+}
+
+// writeTotalCount exposes how many jobs match the current filter so a paging
+// caller can compute the page count. It travels in a header because the
+// response body stays a plain job array, which keeps existing clients working.
+func writeTotalCount(w http.ResponseWriter, total int) {
+	w.Header().Set("X-Total-Count", strconv.Itoa(total))
+	// Cross-origin callers can only read a header when it is explicitly exposed.
+	w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count")
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

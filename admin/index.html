@@ -84,6 +84,7 @@
   .btn.warn { color: var(--amber); }
   .btn.warn:hover { border-color: var(--amber); background: #fdf6e8; }
   .btn.sm { padding: 3px 9px; font-size: 12px; border-radius: 6px; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
 
   .table-wrap {
     background: var(--card);
@@ -92,6 +93,36 @@
     overflow: hidden;
   }
   table { width: 100%; border-collapse: collapse; }
+
+  .pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+  .pager-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  #jobSearch {
+    width: 220px;
+    padding: 5px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+  }
+  #jobSearch:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(79, 110, 247, .12); }
+  #pageSize {
+    padding: 4px 6px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--card);
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+  }
   thead th {
     text-align: left;
     font-size: 12px;
@@ -312,6 +343,23 @@
     </table>
   </div>
   <div id="empty" class="empty hidden">暂无任务，点击右上角「新建任务」创建第一个任务。</div>
+
+  <div class="pager">
+    <input type="search" id="jobSearch" placeholder="搜索任务 ID / 名称">
+    <div class="pager-right">
+      <span class="muted" id="pagerInfo">—</span>
+      <select id="pageSize" title="每页条数">
+        <option value="10">10 条/页</option>
+        <option value="20">20 条/页</option>
+        <option value="50">50 条/页</option>
+        <option value="100">100 条/页</option>
+        <option value="0">全部</option>
+      </select>
+      <button class="btn sm" id="prevPage">上一页</button>
+      <span class="muted" id="pageLabel">1 / 1</span>
+      <button class="btn sm" id="nextPage">下一页</button>
+    </div>
+  </div>
 </main>
 
 <div id="modal" class="modal hidden">
@@ -390,9 +438,14 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const trunc = (s, n) => (s && s.length > n ? s.slice(0, n) + '…' : s);
 
-let jobs = [];
+let jobs = [];           // 当前页的任务
 let editingId = null;
 let funcNames = []; // registered Go-function names, offered by the func dropdown
+let totalJobs = 0;   // 满足当前过滤条件的任务总数（来自 X-Total-Count 响应头）
+let page = 1;        // 当前页码，从 1 开始
+let pageSize = 20;   // 每页条数，0 表示不分页（取全部）
+let query = '';      // 搜索关键字
+let refreshing = false; // 请求进行中标记，避免慢请求与定时轮询叠加
 
 // 统一格式 YYYY-MM-DD HH:mm:ss(本地时区),避免 toLocaleString 在不同环境下的输出差异
 function fmtTime(iso) {
@@ -417,6 +470,18 @@ async function api(path, method = 'GET', body) {
   try { data = await res.json(); } catch (e) { /* non-JSON response */ }
   if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
   return data;
+}
+
+// 任务列表接口的响应体仍是任务数组（保持对旧调用方兼容），
+// 满足条件的总数放在 X-Total-Count 响应头里，这里一并取出。
+async function apiPage(path) {
+  const res = await fetch(API_PREFIX + '/' + path);
+  let items = null;
+  try { items = await res.json(); } catch (e) { /* non-JSON response */ }
+  if (!res.ok) throw new Error((items && items.error) || ('HTTP ' + res.status));
+  const list = Array.isArray(items) ? items : [];
+  const raw = parseInt(res.headers.get('X-Total-Count'), 10);
+  return { items: list, total: isNaN(raw) ? list.length : raw };
 }
 
 function toast(msg, type = 'info') {
@@ -503,26 +568,79 @@ function row(j) {
 function render() {
   const tbody = $('#rows');
   if (!jobs.length) {
-    $('#empty').classList.remove('hidden');
+    const empty = $('#empty');
+    // "搜索无结果"和"一个任务都没有"是两种情况，提示文案要区分开
+    empty.textContent = query
+      ? '没有匹配「' + query + '」的任务。'
+      : '暂无任务，点击右上角「新建任务」创建第一个任务。';
+    empty.classList.remove('hidden');
     tbody.innerHTML = '';
     return;
   }
   $('#empty').classList.add('hidden');
-  jobs.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  // 排序由服务端完成（GET /api/jobs 的 sort / order 参数），本地不再排序
   tbody.innerHTML = jobs.map(row).join('');
 }
 
+/* ---------- 分页 ---------- */
+
+function totalPages() {
+  if (pageSize <= 0) return 1; // 不分页（取全部）时恒为 1 页
+  return Math.max(1, Math.ceil(totalJobs / pageSize));
+}
+
+function renderPager() {
+  const tp = totalPages();
+  $('#pagerInfo').textContent = '共 ' + totalJobs + ' 条';
+  $('#pageLabel').textContent = page + ' / ' + tp;
+  $('#prevPage').disabled = page <= 1;
+  $('#nextPage').disabled = page >= tp;
+}
+
+// 拼出任务列表接口的查询串
+function pageQuery() {
+  const p = new URLSearchParams();
+  if (pageSize > 0) {
+    p.set('limit', String(pageSize));
+    p.set('offset', String((page - 1) * pageSize));
+  }
+  if (query) p.set('q', query);
+  p.set('sort', 'name');
+  p.set('order', 'asc');
+  return p.toString();
+}
+
+// 并发拉取实例状态与当前页任务：with_jobs=0 让状态接口不再回传全量任务
+async function fetchPage() {
+  const [s, pd] = await Promise.all([
+    api('api/status?with_jobs=0'),
+    apiPage('api/jobs?' + pageQuery()),
+  ]);
+  return { status: s, jobs: pd.items, total: pd.total };
+}
+
 async function refresh() {
+  if (refreshing) return; // 上一轮还没返回就跳过，避免慢请求堆积
+  refreshing = true;
   try {
-    const s = await api('api/status');
-    $('#instance').textContent = s.instance_id || '—';
+    let r = await fetchPage();
+    // 任务被删除 / 过滤后当前页可能越界，回退到最后一页再取一次
+    if (pageSize > 0 && page > 1 && (page - 1) * pageSize >= r.total) {
+      page = Math.max(1, Math.ceil(r.total / pageSize));
+      r = await fetchPage();
+    }
+    $('#instance').textContent = r.status.instance_id || '—';
     const leader = $('#leader');
-    leader.textContent = s.is_leader ? 'LEADER' : 'FOLLOWER';
-    leader.className = 'chip ' + (s.is_leader ? 'leader' : 'follower');
-    jobs = Object.values(s.jobs || {});
+    leader.textContent = r.status.is_leader ? 'LEADER' : 'FOLLOWER';
+    leader.className = 'chip ' + (r.status.is_leader ? 'leader' : 'follower');
+    jobs = r.jobs;
+    totalJobs = r.total;
     render();
+    renderPager();
   } catch (e) {
     toast('状态刷新失败：' + e.message, 'error');
+  } finally {
+    refreshing = false;
   }
 }
 
@@ -703,19 +821,36 @@ $('#jobForm').addEventListener('submit', async ev => {
   }
 });
 
-/* ---------- 自动刷新偏好（localStorage 持久化） ---------- */
+/* ---------- 本地偏好（localStorage 持久化） ---------- */
 
 const LS_AUTO_REFRESH = 'agcron.autoRefresh';
 const LS_REFRESH_SECS = 'agcron.refreshIntervalSecs';
+const LS_PAGE_SIZE = 'agcron.pageSize';
 
-// 恢复上次选择的开关与间隔；localStorage 不可用（隐私模式等）时静默沿用 HTML 默认值
+// 恢复上次选择的开关、间隔与每页条数；localStorage 不可用（隐私模式等）时静默沿用 HTML 默认值
 function loadRefreshPrefs() {
   try {
     const on = localStorage.getItem(LS_AUTO_REFRESH);
     if (on !== null) $('#autoRefresh').checked = on === '1';
     const secs = parseInt(localStorage.getItem(LS_REFRESH_SECS), 10);
     if (!isNaN(secs)) $('#refreshInterval').value = Math.max(2, secs);
+    const ps = parseInt(localStorage.getItem(LS_PAGE_SIZE), 10);
+    if (!isNaN(ps) && ps >= 0) pageSize = ps;
   } catch (e) { /* 忽略：读不到就用默认值 */ }
+}
+
+// 把恢复出来的每页条数写回下拉框；若该值不在选项里（如存储被手工改过）则回退默认 20
+function applyPageSize() {
+  const sel = $('#pageSize');
+  sel.value = String(pageSize);
+  if (sel.value === '') {
+    pageSize = 20;
+    sel.value = '20';
+  }
+}
+
+function savePageSize() {
+  try { localStorage.setItem(LS_PAGE_SIZE, String(pageSize)); } catch (e) { /* 忽略 */ }
 }
 
 // 保存偏好。内部调用 refreshIntervalMs()，它会把输入框规范化为最终生效值（最小 2 秒），
@@ -767,7 +902,37 @@ $('#autoRefresh').addEventListener('change', e => {
   }
 });
 
+/* ---------- 分页与搜索 ---------- */
+
+$('#prevPage').addEventListener('click', () => {
+  if (page > 1) { page--; refresh(); }
+});
+
+$('#nextPage').addEventListener('click', () => {
+  if (page < totalPages()) { page++; refresh(); }
+});
+
+$('#pageSize').addEventListener('change', e => {
+  pageSize = parseInt(e.target.value, 10) || 0;
+  savePageSize();
+  page = 1; // 每页条数变了，回到第一页，避免落在越界页上
+  refresh();
+});
+
+// 搜索输入做防抖，避免每敲一个字都打一次接口
+let searchTimer = null;
+$('#jobSearch').addEventListener('input', e => {
+  const v = e.target.value;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    query = v.trim();
+    page = 1;
+    refresh();
+  }, 300);
+});
+
 loadRefreshPrefs(); // 先恢复上次偏好，再决定是否启动定时器
+applyPageSize();
 refresh();
 if ($('#autoRefresh').checked) startAutoRefresh();
 </script>

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	// Register the MySQL driver.
 	_ "github.com/go-sql-driver/mysql"
@@ -45,8 +46,12 @@ func Open(dsn string, table string) (*Store, error) {
 	return New(db, table), nil
 }
 
-// Ensure Store satisfies the jobstore.Store interface at compile time.
-var _ jobstore.Store = (*Store)(nil)
+// Ensure Store satisfies the jobstore.Store and jobstore.Pager interfaces at
+// compile time.
+var (
+	_ jobstore.Store = (*Store)(nil)
+	_ jobstore.Pager = (*Store)(nil)
+)
 
 // DDL is the recommended table schema for job definitions.
 // For tables created by an older version (before the shell column existed),
@@ -114,6 +119,71 @@ func (s *Store) List(ctx context.Context) (map[string]jobstore.JobDef, error) {
 		return nil, fmt.Errorf("mysqlstore: list rows: %w", err)
 	}
 	return out, nil
+}
+
+// ListPage implements jobstore.Pager: filtering, sorting and paging are pushed
+// down to SQL, so a large job table never has to be read into memory.
+//
+// The response mirrors the in-memory fallback in jobstore.AsPager: Total counts
+// every job matching the query, while Jobs holds only the requested window.
+func (s *Store) ListPage(ctx context.Context, opts jobstore.ListOptions) (jobstore.ListResult, error) {
+	opts = opts.Normalize()
+
+	// Sort column comes from a whitelist, never straight from user input.
+	col := "name"
+	if opts.SortBy == jobstore.SortByID {
+		col = "id"
+	}
+	dir := "ASC"
+	if opts.Desc {
+		dir = "DESC"
+	}
+
+	var (
+		where string
+		args  []any
+	)
+	if q := strings.TrimSpace(opts.Query); q != "" {
+		where = " WHERE (id LIKE ? OR name LIKE ?)"
+		like := "%" + escapeLike(q) + "%"
+		args = append(args, like, like)
+	}
+
+	// Total and the current window are two separate queries: keeping them apart
+	// lets each backend choose the best index instead of scanning for the count.
+	var total int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+s.table+where, args...).Scan(&total); err != nil {
+		return jobstore.ListResult{}, fmt.Errorf("mysqlstore: count: %w", err)
+	}
+
+	// "id ASC" is a stable tie-breaker that matches jobstore.SortJobs, so paging
+	// never skips or repeats a row when the primary column has duplicates.
+	query := "SELECT id, name, type, schedule, with_seconds, enabled, func_name, http, shell FROM " +
+		s.table + where + " ORDER BY " + col + " " + dir + ", id ASC"
+	pageArgs := args
+	if opts.Limit > 0 {
+		query += " LIMIT ? OFFSET ?"
+		pageArgs = append(append([]any{}, args...), opts.Limit, opts.Offset)
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, pageArgs...)
+	if err != nil {
+		return jobstore.ListResult{}, fmt.Errorf("mysqlstore: list page: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]jobstore.JobDef, 0, opts.Limit)
+	for rows.Next() {
+		d, err := scanJob(rows)
+		if err != nil {
+			return jobstore.ListResult{}, err
+		}
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return jobstore.ListResult{}, fmt.Errorf("mysqlstore: list page rows: %w", err)
+	}
+	return jobstore.ListResult{Jobs: out, Total: total}, nil
 }
 
 func (s *Store) Get(ctx context.Context, id string) (jobstore.JobDef, bool, error) {
@@ -210,6 +280,14 @@ func (s *Store) LastExecution(ctx context.Context, jobID string) (jobstore.Execu
 // nullString wraps a Go string into a sql.NullString (empty => NULL).
 func nullString(s string) sql.NullString {
 	return sql.NullString{String: s, Valid: s != ""}
+}
+
+// escapeLike escapes LIKE wildcards so a user-supplied keyword is matched
+// literally, which keeps the SQL filter identical to jobstore.MatchJob.
+// MySQL treats "\" as the default escape character, so no ESCAPE clause is
+// needed.
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
 type rowScanner interface {

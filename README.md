@@ -11,8 +11,8 @@
   - `func`：注册的 Go 函数任务。
   - `http`：对外发起 HTTP 请求任务。
   - `shell`：在 Leader 实例上通过系统 Shell（`/bin/sh -c`）执行命令，支持管道 / 重定向 / 环境变量，可配置工作目录与超时。
-- **可插拔存储**：`jobstore.Store` 是接口，默认 Redis 实现，另含 MySQL 实现示例，可自行扩展。
-- **Admin HTTP 控制面**：查看状态 / 列出任务 / 创建 / 删除 / 启停任务。
+- **可插拔存储**：`jobstore.Store` 是接口，默认 Redis 实现，另含 MySQL 实现示例，可自行扩展；额外实现可选的 `jobstore.Pager` 即可把筛选 / 排序 / 分页下推到自己的存储。
+- **Admin HTTP 控制面**：查看状态 / 列出任务（支持搜索、排序、分页）/ 创建 / 删除 / 启停任务。
 
 ## 架构
 
@@ -242,9 +242,9 @@ curl http://localhost:8080/agcron/api/jobs/job-http
 | 方法     | 路径                          | 说明                                               |
 | -------- | ----------------------------- | -------------------------------------------------- |
 | `GET`    | `/agcron`                     | 内嵌的任务管理 Web UI（零依赖，直接浏览器访问）    |
-| `GET`    | `/agcron/api/status`          | 返回当前实例、是否 Leader、全部任务                |
+| `GET`    | `/agcron/api/status`          | 返回当前实例、是否 Leader、全部任务；`?with_jobs=0` 只返回前两项 |
 | `GET`    | `/agcron/api/funcs`           | 返回已注册 Go 函数名列表（供 func 任务下拉选择）    |
-| `GET`    | `/agcron/api/jobs`            | 列出全部任务                                       |
+| `GET`    | `/agcron/api/jobs`            | 列出任务，支持 `q` / `sort` / `order` / `limit` / `offset`（见下） |
 | `POST`   | `/agcron/api/jobs`            | 创建 / 覆盖一个任务（body 为 `JobDef`，需含 `id`） |
 | `GET`    | `/agcron/api/jobs/{id}`       | 获取单个任务                                       |
 | `DELETE` | `/agcron/api/jobs/{id}`       | 删除任务                                           |
@@ -254,6 +254,27 @@ curl http://localhost:8080/agcron/api/jobs/job-http
 | `POST`   | `/agcron/api/echo`            | 示例 HTTP 任务的自带回显目标                       |
 
 > 任意实例收到写入请求后写入共享存储，reconciler 会在各实例上周期对齐，因此**单机写入即可收敛整个集群**。
+
+`GET /agcron/api/jobs` 支持搜索、排序与分页，参数全部可选：
+
+| 参数     | 默认   | 说明                                                 |
+| -------- | ------ | ---------------------------------------------------- |
+| `q`      | 空     | 关键字，大小写不敏感地匹配任务 ID 或名称             |
+| `sort`   | `name` | 排序字段：`name` 或 `id`                             |
+| `order`  | `asc`  | `asc` 或 `desc`                                      |
+| `limit`  | 不限   | 返回条数上限（最大 500）；不传即返回全部，保持旧行为 |
+| `offset` | `0`    | 跳过的条数                                           |
+
+响应体仍是任务数组（对旧调用方保持兼容），满足筛选条件的**总数**放在 `X-Total-Count` 响应头中，并已通过 `Access-Control-Expose-Headers` 暴露，跨域时前端也能读取：
+
+```bash
+# 按名称排序取第 2 页（每页 20 条），从响应头拿总数
+curl -i 'http://localhost:8080/agcron/api/jobs?limit=20&offset=20&sort=name&order=asc'
+# HTTP/1.1 200 OK
+# X-Total-Count: 137
+```
+
+内置 Web UI 默认每页 20 条，支持关键字搜索与切换每页条数，偏好保存在浏览器 localStorage；轮询时用 `?with_jobs=0` 只取实例 / Leader 状态，任务列表另行分页拉取。
 
 示例：
 
@@ -354,6 +375,31 @@ eng, _ := agcron.New(ctx, agcron.Config{
 ```
 
 > 注意：领导者选举始终依赖 Redis，自定义 `Store` 仅替换任务定义的存储后端。
+
+### 可选：下推分页（`jobstore.Pager`）
+
+`jobstore.Store` 只要求 `List` 返回全量，因此**已有的自定义实现无需任何改动**：Admin 层通过 `jobstore.AsPager(store)` 获取分页能力，未实现 `Pager` 的存储会自动回退到内存分页（先取全量，再在内存里过滤、排序、切页），行为与旧版"前端拿全量自己渲染"一致。
+
+任务量较大时，建议让自己的存储额外实现 `jobstore.Pager`，把筛选 / 排序 / 分页下推给后端：
+
+```go
+// 实现 jobstore.Pager 后，Admin API 与 Web UI 会自动走这条路径，调用方无需改动
+func (s *MyStore) ListPage(ctx context.Context, opts jobstore.ListOptions) (jobstore.ListResult, error) {
+	opts = opts.Normalize() // 规范化 SortBy / Offset / Limit，与内存兜底保持一致
+
+	// ... 用 opts.Query / opts.SortBy / opts.Desc 生成 WHERE 与 ORDER BY，
+	//     再用 opts.Limit / opts.Offset 生成 LIMIT / OFFSET
+	// 返回：当前页的 Jobs + 满足条件的 Total（不受 Limit / Offset 影响）
+	return jobstore.ListResult{Jobs: page, Total: total}, nil
+}
+```
+
+内置的 `mysqlstore` 就是这样做的：`COUNT(*)` 取总数，`ORDER BY <白名单列>, id ASC` 让分页稳定不重不漏，`LIMIT ? OFFSET ?` 直接切页。此外 `jobstore` 还导出了几个辅助函数，便于自定义实现与内存兜底保持相同语义：
+
+- `jobstore.MatchJob(d, query)`：`q` 关键字的大小写不敏感匹配规则。
+- `jobstore.SortJobs(jobs, opts)`、`jobstore.PaginateJobs(jobs, opts)`：默认排序与切页规则。
+
+> 排序语义最终由存储决定：内存兜底按 Go 字符串（字节序）比较，MySQL 等后端按自身 collation 排序，中文与大小写的先后顺序可能略有差异。
 
 ## 运行示例
 

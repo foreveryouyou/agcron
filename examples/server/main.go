@@ -21,15 +21,16 @@ func main() {
 		instID, _ = os.Hostname()
 	}
 
+	adminAddr := envOr("ADMIN_ADDR", ":8080")
 	eng, err := agcron.New(context.Background(), agcron.Config{
 		InstanceID:  instID,
 		RedisAddr:   envOr("REDIS_ADDR", "localhost:6379"),
-		RedisPass:   envOr("REDIS_PASS", "redis_JPtEYa"),
+		RedisPass:   envOr("REDIS_PASS", ""),
 		RedisDb:     0,
 		RedisPrefix: envOr("KEY_PREFIX", ""), // namespaces all Redis keys; share one Redis DB safely
 		ElectorTTL:  10 * time.Second,
 		Reconcile:   5 * time.Second,
-		AdminAddr:   ":8080",
+		AdminAddr:   adminAddr,
 		AdminPrefix: "/agcron",
 		Funcs: executor.FuncRegistry{
 			"sayHello": func(ctx context.Context, j jobstore.JobDef) (string, error) {
@@ -51,7 +52,7 @@ func main() {
 
 	// 同时监听 ctx 取消与默认退出信号,收到信号后库内部自动优雅停止
 	eng.Start(context.Background())
-	log.Printf("[%s] started; admin on :8080", instID)
+	log.Printf("[%s] started; admin on %s", instID, adminAddr)
 	<-eng.Done() // block until the engine stops on shutdown signals; allows Ctrl+C to exit
 }
 
