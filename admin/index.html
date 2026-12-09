@@ -90,9 +90,11 @@
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    overflow: hidden;
+    /* 万一内容仍超宽，允许横向滚动查看，而不是把「启用/操作」列裁掉 */
+    overflow-x: auto;
+    overflow-y: hidden;
   }
-  table { width: 100%; border-collapse: collapse; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 
   .pager {
     display: flex;
@@ -133,6 +135,14 @@
     border-bottom: 1px solid var(--border);
     white-space: nowrap;
   }
+  /* 固定列宽：fixed 布局下表格宽度恒等于容器，长内容不会再撑出容器挤掉末两列 */
+  thead th:nth-child(1) { width: 12%; }
+  thead th:nth-child(2) { width: 18%; }
+  thead th:nth-child(3) { width: 16%; }
+  thead th:nth-child(4) { width: 16%; }
+  thead th:nth-child(5) { width: 22%; }
+  thead th:nth-child(6) { width: 64px; }
+  thead th:nth-child(7) { width: 180px; }
   tbody td {
     padding: 10px 14px;
     border-bottom: 1px solid #f0f3f9;
@@ -143,8 +153,9 @@
   tr.disabled-row .job-name { opacity: .55; }
   tr.disabled-row td { background: #fafbfd; }
 
-  .job-name { font-weight: 600; }
-  .job-id { font-size: 12px; color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace; }
+  /* 长任务 ID/名称允许断行，避免撑宽表格列 */
+  .job-name { font-weight: 600; overflow-wrap: anywhere; }
+  .job-id { font-size: 12px; color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
   .muted { color: var(--muted); font-size: 12px; }
   .tag { display: inline-block; margin-left: 6px; font-size: 11px; color: var(--muted); background: #eef1f8; border-radius: 4px; padding: 0 5px; }
   .badge {
@@ -161,13 +172,14 @@
   .badge.http { background: #f3ecfe; color: var(--purple); }
   .badge.shell { background: #e0f7f4; color: #0d9488; }
   .badge.none { background: #eef1f8; color: var(--muted); }
-  .err { font-size: 12px; color: var(--red); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* 跟随列宽省略，固定值会把表格撑出容器 */
+  .err { font-size: 12px; color: var(--red); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .result-text {
     display: inline-block;
     font-size: 12px;
     color: var(--muted);
     font-family: ui-monospace, Menlo, Consolas, monospace;
-    max-width: 300px;
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -297,9 +309,112 @@
 
   @media (max-width: 760px) {
     .grid2 { grid-template-columns: 1fr; }
-    main { padding: 0 12px; }
-    header { padding: 12px 14px; }
-    thead th:nth-child(3), tbody td:nth-child(3) { display: none; }
+    main { width: 100%; padding: 0 12px; margin: 16px auto 40px; }
+    header { padding: 12px 14px; flex-wrap: wrap; gap: 8px; }
+    header h1 { font-size: 16px; }
+    .toolbar { flex-wrap: wrap; gap: 10px; }
+    .toolbar-right { flex-wrap: wrap; gap: 8px; }
+    #jobSearch { width: 100%; }
+    .pager-right { width: 100%; justify-content: space-between; }
+    /* 弹框高度限制在遮罩可用区域内（100% 已扣除遮罩上下 padding）：
+       标题与底部按钮保持可见，超长的表单在中间区域竖直滚动；
+       遮罩本身保留滚动能力，作为软键盘弹出时的兜底 */
+    .modal { padding: 16px 12px; }
+    .modal-box {
+      padding: 18px 16px 16px;
+      max-height: 90%;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-head { flex: 0 0 auto; }
+    #jobForm {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+    }
+    .modal-foot {
+      position: sticky;
+      bottom: 0;
+      z-index: 1;
+      background: var(--card);
+    }
+
+    /* 窄屏把表格的每一行渲染成一张卡片：隐藏表头，单元格改为纵向排列，
+       并用 data-label 补出桌面端由表头提供的字段名（调度列不再被隐藏）。 */
+    .table-wrap { background: none; border: 0; border-radius: 0; overflow: visible; }
+    .table-wrap table, .table-wrap tbody { display: block; }
+    .table-wrap thead { display: none; }
+    .table-wrap tbody tr {
+      position: relative;
+      display: block;
+      margin-bottom: 12px;
+      padding: 12px 14px 10px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: 0 1px 3px rgba(20, 26, 38, .06);
+    }
+    .table-wrap tbody tr:last-child { margin-bottom: 0; }
+    .table-wrap tbody tr:hover { background: var(--card); }
+    .table-wrap tbody tr.disabled-row,
+    .table-wrap tbody tr.disabled-row:hover { background: #fafbfd; }
+    .table-wrap tbody td {
+      display: block;
+      padding: 5px 0;
+      border-bottom: 1px solid #f0f3f9;
+      background: transparent;
+    }
+    .table-wrap tbody tr:last-child td { border-bottom: 1px solid #f0f3f9; }
+    .table-wrap tbody tr.disabled-row td { background: transparent; }
+    .table-wrap tbody td[data-label] { position: relative; padding-left: 76px; }
+    .table-wrap tbody td[data-label]::before {
+      content: attr(data-label);
+      position: absolute;
+      left: 0;
+      top: 5px;
+      width: 68px;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    /* 首行作为卡片标题，右上角放启用开关，底部操作按钮铺满一行 */
+    .table-wrap tbody td:nth-child(1) {
+      padding: 0 78px 10px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .job-name { font-size: 15px; }
+    .table-wrap tbody td:nth-child(6) {
+      position: absolute;
+      top: 13px;
+      right: 14px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0;
+      border-bottom: 0;
+      white-space: nowrap;
+    }
+    .table-wrap tbody td:nth-child(6)::before {
+      content: '启用';
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .table-wrap tbody td:nth-child(7) { padding: 10px 0 0; border-bottom: 0; }
+    .table-wrap .actions { flex-wrap: nowrap; gap: 8px; }
+    .table-wrap .actions .btn { flex: 1; padding: 7px 8px; font-size: 13px; }
+
+    /* 卡片有整行宽度，结果/错误文本不再按桌面窄列省略 */
+    .err, .result-text {
+      max-width: 100%;
+      white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
+      overflow-wrap: anywhere;
+    }
   }
 </style>
 </head>
@@ -555,10 +670,10 @@ function actionsCell(j) {
 function row(j) {
   return '<tr class="' + (j.enabled ? '' : 'disabled-row') + '">'
     + '<td><div class="job-name">' + esc(j.name) + '</div><div class="job-id">' + esc(j.id) + '</div></td>'
-    + '<td>' + typeCell(j) + '</td>'
-    + '<td>' + esc(j.schedule) + (j.withSeconds ? '<span class="tag">含秒</span>' : '') + (j.singleton ? '<span class="tag">防重叠</span>' : '') + '</td>'
-    + '<td>' + lastCell(j.last_execution) + '</td>'
-    + '<td>' + resultCell(j.last_execution) + '</td>'
+    + '<td data-label="类型">' + typeCell(j) + '</td>'
+    + '<td data-label="调度">' + esc(j.schedule) + (j.withSeconds ? '<span class="tag">含秒</span>' : '') + (j.singleton ? '<span class="tag">防重叠</span>' : '') + '</td>'
+    + '<td data-label="上次执行">' + lastCell(j.last_execution) + '</td>'
+    + '<td data-label="结果">' + resultCell(j.last_execution) + '</td>'
     + '<td><label class="switch"><input type="checkbox" data-action="toggle" data-id="' + esc(j.id) + '"'
     + (j.enabled ? ' checked' : '') + '><span class="slider"></span></label></td>'
     + '<td>' + actionsCell(j) + '</td>'
