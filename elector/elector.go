@@ -15,6 +15,15 @@ import (
 
 var errNotLeader = errors.New("not leader")
 
+const (
+	// DefaultTTL is used when the caller passes a non-positive TTL.
+	DefaultTTL = 10 * time.Second
+	// MinTTL is the smallest accepted lock TTL. Below this the heartbeat ticker
+	// interval would round to zero and normal network jitter would look like
+	// leadership loss.
+	MinTTL = time.Second
+)
+
 // Every check-and-mutate pair on the leadership key runs in Redis via Lua so
 // that it is atomic. A plain GET followed by PEXPIRE/DEL can renew or delete a
 // lock that expired in between and now belongs to another instance.
@@ -50,15 +59,41 @@ return 0
 `)
 )
 
+// NormalizeTTL clamps a user supplied TTL to a usable range.
+func NormalizeTTL(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return DefaultTTL
+	}
+	if ttl < MinTTL {
+		return MinTTL
+	}
+	return ttl
+}
+
+// OpTimeout is the timeout used for a single election Redis operation. Callers
+// configuring their own go-redis client can use it to keep ReadTimeout aligned
+// with the elector (see agcron.New).
+func OpTimeout(ttl time.Duration) time.Duration {
+	t := NormalizeTTL(ttl) / 2
+	if t < time.Second {
+		t = time.Second
+	}
+	if t > 5*time.Second {
+		t = 5 * time.Second
+	}
+	return t
+}
+
 // RedisElector implements gocron's Elector interface (IsLeader(context.Context) error)
 // using a Redis lock (SET NX + heartbeat renewal). Only the instance holding the lock
 // is the leader and runs jobs; followers stay warm and take over if the leader dies.
 type RedisElector struct {
-	client *redis.Client
-	key    string
-	id     string
-	ttl    time.Duration
-	log    logx.Logger
+	client    *redis.Client
+	key       string
+	id        string
+	ttl       time.Duration
+	opTimeout time.Duration
+	log       logx.Logger
 
 	mu       sync.RWMutex
 	isLeader bool
@@ -70,19 +105,18 @@ type RedisElector struct {
 }
 
 // New constructs a RedisElector and starts its campaign loop. ttl is the lock
-// lifetime; pass <=0 for the default of 10s. log is optional; a nil value uses
-// the logx.Default logger.
+// lifetime; pass <=0 for DefaultTTL, values below MinTTL are clamped. log is
+// optional; a nil value uses the logx.Default logger.
 func New(client *redis.Client, key, id string, ttl time.Duration, log logx.Logger) *RedisElector {
-	if ttl <= 0 {
-		ttl = 10 * time.Second
-	}
+	ttl = NormalizeTTL(ttl)
 	e := &RedisElector{
-		client: client,
-		key:    key,
-		id:     id,
-		ttl:    ttl,
-		log:    logx.With(log),
-		stopCh: make(chan struct{}),
+		client:    client,
+		key:       key,
+		id:        id,
+		ttl:       ttl,
+		opTimeout: OpTimeout(ttl),
+		log:       logx.With(log),
+		stopCh:    make(chan struct{}),
 	}
 	e.wg.Add(1)
 	go e.campaign()
@@ -109,7 +143,7 @@ func (e *RedisElector) campaign() {
 }
 
 func (e *RedisElector) try() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), e.opTimeout)
 	defer cancel()
 
 	epoch, err := acquireScript.Run(ctx, e.client,
@@ -191,7 +225,7 @@ func (e *RedisElector) IsLeader(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	c, cancel := context.WithTimeout(ctx, 2*time.Second)
+	c, cancel := context.WithTimeout(ctx, e.opTimeout)
 	defer cancel()
 	n, err := checkScript.Run(c, e.client, []string{e.key}, e.id).Int64()
 	if err != nil {
@@ -218,7 +252,8 @@ func (e *RedisElector) Close() {
 	e.once.Do(func() {
 		close(e.stopCh)
 		e.wg.Wait()
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), e.opTimeout)
+		defer cancel()
 		if _, err := releaseScript.Run(ctx, e.client, []string{e.key}, e.id).Result(); err != nil {
 			e.log.Errorf("[elector %s] release error: %v", e.id, err)
 		}

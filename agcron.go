@@ -100,11 +100,18 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 	lg := logx.With(cfg.Logger)
 
+	// Keep the client timeouts aligned with the elector: an election operation
+	// must not be cut short by a shorter ReadTimeout (the old 2s election
+	// timeout vs go-redis' 3s default caused spurious leadership loss).
+	ioTimeout := elector.OpTimeout(cfg.ElectorTTL) + time.Second
 	rdb := redis.NewClient(&redis.Options{
-		Addr:     cfg.RedisAddr,
-		DB:       cfg.RedisDb,
-		Password: cfg.RedisPass,
-		Username: cfg.RedisUser,
+		Addr:         cfg.RedisAddr,
+		DB:           cfg.RedisDb,
+		Password:     cfg.RedisPass,
+		Username:     cfg.RedisUser,
+		DialTimeout:  5 * time.Second,
+		ReadTimeout:  ioTimeout,
+		WriteTimeout: ioTimeout,
 	})
 	if err := rdb.Ping(ctx).Err(); err != nil {
 		return nil, fmt.Errorf("redis ping failed: %w", err)
