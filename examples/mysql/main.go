@@ -6,7 +6,7 @@
 //
 //	dsn := "root:pass@tcp(localhost:3306)/cron?parseTime=true"
 //	db, _ := sql.Open("mysql", dsn)
-//	store := mysqlstore.New(db, "cron_jobs")
+//	store := mysqlstore.New(db)
 //	store.Migrate(ctx)
 package main
 
@@ -43,7 +43,7 @@ func main() {
 	}
 	defer db.Close()
 
-	store := mysqlstore.New(db, "cron_jobs")
+	store := mysqlstore.New(db)
 	if err := store.Migrate(ctx); err != nil {
 		log.Fatalf("migrate mysql store failed: %v", err)
 	}

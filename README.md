@@ -377,7 +377,7 @@ import (
 )
 
 db, _ := sql.Open("mysql", "user:pass@tcp(localhost:3306)/cron?parseTime=true")
-store := mysqlstore.New(db, "cron_jobs")
+store := mysqlstore.New(db)
 store.Migrate(ctx) // 首次创建表
 
 eng, _ := agcron.New(ctx, agcron.Config{

@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 
 	// Register the MySQL driver.
@@ -18,11 +17,17 @@ import (
 	"github.com/foreveryouyou/agcron/jobstore"
 )
 
+// Fixed table names used by this store: job definitions live in cron_jobs,
+// last-execution records in cron_executions. Both are created by Migrate.
+const (
+	jobsTable = "cron_jobs"
+	execTable = "cron_executions"
+)
+
 // Store is a MySQL implementation of jobstore.Store. Job definitions live in
-// a single table, one row per job.
+// cron_jobs and last-execution records in cron_executions, one row per job.
 type Store struct {
-	db    *sql.DB
-	table string
+	db *sql.DB
 }
 
 // New wraps an existing *sql.DB. Caller owns the connection lifecycle.
@@ -30,21 +35,18 @@ type Store struct {
 //
 //	dsn := "user:pass@tcp(127.0.0.1:3306)/cron?parseTime=true&charset=utf8mb4"
 //	db, _ := sql.Open("mysql", dsn)
-//	store := mysqlstore.New(db, "cron_jobs")
-func New(db *sql.DB, table string) *Store {
-	if table == "" {
-		table = "cron_jobs"
-	}
-	return &Store{db: db, table: table}
+//	store := mysqlstore.New(db)
+func New(db *sql.DB) *Store {
+	return &Store{db: db}
 }
 
 // Open opens a MySQL connection and returns a Store backed by it.
-func Open(dsn string, table string) (*Store, error) {
+func Open(dsn string) (*Store, error) {
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("mysqlstore: open: %w", err)
 	}
-	return New(db, table), nil
+	return New(db), nil
 }
 
 // Ensure Store satisfies the jobstore.Store and jobstore.Pager interfaces at
@@ -76,8 +78,8 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 `
 
-// execDDL is the schema for the last-execution table. It is kept separate from
-// cron_jobs so existing deployments are not forced to migrate their job table.
+// execDDL is the schema for the last-execution table, kept separate from
+// cron_jobs so job definitions and execution results evolve independently.
 const execDDL = `
 CREATE TABLE IF NOT EXISTS cron_executions (
     job_id       VARCHAR(128) NOT NULL,
@@ -93,17 +95,9 @@ CREATE TABLE IF NOT EXISTS cron_executions (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 `
 
-var tableIdent = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
-
 // Migrate creates the job table and the executions table if they do not exist.
 func (s *Store) Migrate(ctx context.Context) error {
-	if !tableIdent.MatchString(s.table) {
-		return fmt.Errorf("mysqlstore: invalid table name %q", s.table)
-	}
-	// DDL documents the canonical cron_jobs schema; honour a custom table name
-	// by substituting it (the name was validated above).
-	ddl := strings.Replace(DDL, "cron_jobs", s.table, 1)
-	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+	if _, err := s.db.ExecContext(ctx, DDL); err != nil {
 		return fmt.Errorf("mysqlstore: migrate jobs: %w", err)
 	}
 	if _, err := s.db.ExecContext(ctx, execDDL); err != nil {
@@ -113,7 +107,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 }
 
 func (s *Store) List(ctx context.Context) (map[string]jobstore.JobDef, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+jobColumns+" FROM "+s.table)
+	rows, err := s.db.QueryContext(ctx, "SELECT "+jobColumns+" FROM "+jobsTable)
 	if err != nil {
 		return nil, fmt.Errorf("mysqlstore: list: %w", err)
 	}
@@ -164,14 +158,14 @@ func (s *Store) ListPage(ctx context.Context, opts jobstore.ListOptions) (jobsto
 	// Total and the current window are two separate queries: keeping them apart
 	// lets each backend choose the best index instead of scanning for the count.
 	var total int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+s.table+where, args...).Scan(&total); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+jobsTable+where, args...).Scan(&total); err != nil {
 		return jobstore.ListResult{}, fmt.Errorf("mysqlstore: count: %w", err)
 	}
 
 	// "id ASC" is a stable tie-breaker that matches jobstore.SortJobs, so paging
 	// never skips or repeats a row when the primary column has duplicates.
 	query := "SELECT " + jobColumns + " FROM " +
-		s.table + where + " ORDER BY " + col + " " + dir + ", id ASC"
+		jobsTable + where + " ORDER BY " + col + " " + dir + ", id ASC"
 	pageArgs := args
 	if opts.Limit > 0 {
 		query += " LIMIT ? OFFSET ?"
@@ -204,7 +198,7 @@ func (s *Store) ListPage(ctx context.Context, opts jobstore.ListOptions) (jobsto
 
 func (s *Store) Get(ctx context.Context, id string) (jobstore.JobDef, bool, error) {
 	row := s.db.QueryRowContext(ctx,
-		"SELECT "+jobColumns+" FROM "+s.table+" WHERE id = ?", id)
+		"SELECT "+jobColumns+" FROM "+jobsTable+" WHERE id = ?", id)
 
 	var d jobstore.JobDef
 	err := scanJobRow(row, &d)
@@ -232,7 +226,7 @@ func (s *Store) Put(ctx context.Context, d jobstore.JobDef) error {
 	}
 
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO `+s.table+`
+		`INSERT INTO `+jobsTable+`
 		 (id, name, type, schedule, with_seconds, enabled, singleton, func_name, func_param, http, shell)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON DUPLICATE KEY UPDATE
@@ -249,7 +243,7 @@ func (s *Store) Put(ctx context.Context, d jobstore.JobDef) error {
 }
 
 func (s *Store) Delete(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM "+s.table+" WHERE id = ?", id)
+	_, err := s.db.ExecContext(ctx, "DELETE FROM "+jobsTable+" WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("mysqlstore: delete %q: %w", id, err)
 	}
@@ -258,7 +252,7 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 
 func (s *Store) OnExecuted(ctx context.Context, rec jobstore.ExecutionRecord) error {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO cron_executions
+		`INSERT INTO `+execTable+`
 		 (job_id, job_name, instance, started_at, finished_at, success, error, http_status, result)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON DUPLICATE KEY UPDATE
@@ -278,7 +272,7 @@ func (s *Store) OnExecuted(ctx context.Context, rec jobstore.ExecutionRecord) er
 func (s *Store) LastExecution(ctx context.Context, jobID string) (jobstore.ExecutionRecord, bool, error) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT job_id, job_name, instance, started_at, finished_at, success, error, http_status, result
-		 FROM cron_executions WHERE job_id = ?`, jobID)
+		 FROM `+execTable+` WHERE job_id = ?`, jobID)
 
 	var (
 		rec     jobstore.ExecutionRecord

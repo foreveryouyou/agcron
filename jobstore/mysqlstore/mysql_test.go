@@ -1,27 +1,19 @@
 package mysqlstore
 
 import (
-	"context"
 	"strings"
 	"testing"
 )
 
-func TestMigrateRejectsInvalidTable(t *testing.T) {
-	s := New(nil, "cron_jobs; DROP TABLE users")
-	if err := s.Migrate(context.Background()); err == nil {
-		t.Fatal("invalid table name must be rejected before any SQL runs")
+func TestDDLUsesFixedTableNames(t *testing.T) {
+	if !strings.Contains(DDL, "CREATE TABLE IF NOT EXISTS "+jobsTable) {
+		t.Fatalf("DDL does not create %s: %s", jobsTable, DDL)
 	}
-}
-
-func TestDDLHonoursCustomTable(t *testing.T) {
-	ddl := strings.Replace(DDL, "cron_jobs", "my_jobs", 1)
-	if !strings.Contains(ddl, "CREATE TABLE IF NOT EXISTS my_jobs") {
-		t.Fatalf("custom table name not applied: %s", ddl)
+	if !strings.Contains(execDDL, "CREATE TABLE IF NOT EXISTS "+execTable) {
+		t.Fatalf("execDDL does not create %s: %s", execTable, execDDL)
 	}
-	for _, col := range []string{"singleton", "func_param", "shell", "http"} {
-		if !strings.Contains(ddl, col) {
-			t.Fatalf("DDL missing column %s", col)
-		}
+	if jobsTable == execTable {
+		t.Fatal("job and execution tables must differ")
 	}
 }
 
