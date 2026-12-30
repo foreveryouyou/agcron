@@ -223,17 +223,19 @@ type ExecutionRecord struct {
 }
 ```
 
-底层通过 `Store` 接口的两个方法持久化，默认实现为覆盖写（每任务仅保留最近一次）：
+底层通过 `Store` 接口的三个方法持久化；最近一次结果按 `JobID` 覆盖写，历史记录另存：
 
 ```go
-// 执行后由 executor 自动调用
+// 执行后由 executor 自动调用（更新最近一次 + 追加历史）
 OnExecuted(ctx context.Context, rec ExecutionRecord) error
-// 读取最近一次结果
+// 读取最近一次结果（点查，供 Admin 状态面使用）
 LastExecution(ctx context.Context, jobID string) (ExecutionRecord, bool, error)
+// 读取单个任务的执行历史（最新在前；Since/Until 过滤 created_at）
+ExecutionHistory(ctx context.Context, jobID string, opts HistoryOptions) ([]ExecutionRecord, error)
 ```
 
-- **Redis 存储**：使用独立 hash key `{prefix}:executions`（默认 `agcron:executions`），按 `JobID` 覆盖。
-- **MySQL 存储**：使用独立表 `cron_executions`，随 `Migrate` 自动创建；该表与 `cron_jobs` 解耦，不影响既有 job 表结构。
+- **Redis 存储**：最近一次写入 hash key `{prefix}:executions`（默认 `agcron:executions`）；历史写入 list `{prefix}:history:{jobID}`，最多保留 `MaxHistoryLimit`（1000）条。
+- **MySQL 存储**：三张表由 `Migrate` 一次创建，表名前缀默认 `ag_`，可通过 `mysqlstore.WithPrefix` 自定义：`{prefix}cron_jobs`（任务定义，自增 `id` 主键 + `job_id` 唯一键 + `created_at`/`updated_at`）、`{prefix}cron_executions`（最近一次，`job_id` 主键）、`{prefix}cron_execution_history`（执行历史，按 `MONTH(created_at)` 预分区 `p01`–`p12` + `pmax`，无主键，按 `created_at` 滚动淘汰需自行定期清理）。`OnExecuted` 在同一事务中双写最近一次与历史表。
 - 失败语义：HTTP 非 2xx、任务函数 panic、shell 被禁用或超时都会记为 `success=false`；响应体 / 命令输出在读取时即有上限，记录里只保留截断预览。
 
 Admin API 的 `/agcron/api/status`、`/agcron/api/jobs`、`/agcron/api/jobs/{id}` 会在每个任务对象中附带 `last_execution` 字段（无记录时省略）。例如：
@@ -373,21 +375,25 @@ func main() {
 import (
 	"database/sql"
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/foreveryouyou/agcron/jobstore"
 	"github.com/foreveryouyou/agcron/jobstore/mysqlstore"
 )
 
 db, _ := sql.Open("mysql", "user:pass@tcp(localhost:3306)/cron?parseTime=true")
-store := mysqlstore.New(db)
-store.Migrate(ctx) // 首次创建表
+store := mysqlstore.New(db, mysqlstore.WithPrefix("ag_")) // 默认 ag_，可传自定义前缀
+store.Migrate(ctx) // 首次创建 ag_cron_jobs / ag_cron_executions / ag_cron_execution_history
 
 eng, _ := agcron.New(ctx, agcron.Config{
 	RedisAddr: "localhost:6379", // 领导者选举仍用 Redis
-	Store:     store,            // 任务定义改用 MySQL
+	Store:     store,            // 任务与执行记录改用 MySQL
 	// ... 其余同上
 })
+
+// 查询某个任务的执行历史（最新在前）
+history, _ := store.ExecutionHistory(ctx, "job-http", jobstore.HistoryOptions{Limit: 20})
 ```
 
-> 注意：领导者选举始终依赖 Redis，自定义 `Store` 仅替换任务定义的存储后端。
+> 注意：领导者选举始终依赖 Redis，自定义 `Store` 仅替换任务与执行记录的存储后端。`mysqlstore.Schema(prefix)` 可预览将要执行的建表 DDL（含表注释与按月分区定义）。
 
 ### 可选：下推分页（`jobstore.Pager`）
 

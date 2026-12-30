@@ -43,7 +43,7 @@ func main() {
 	}
 	defer db.Close()
 
-	store := mysqlstore.New(db)
+	store := mysqlstore.New(db, mysqlstore.WithPrefix(envOr("MYSQL_PREFIX", mysqlstore.DefaultPrefix)))
 	if err := store.Migrate(ctx); err != nil {
 		log.Fatalf("migrate mysql store failed: %v", err)
 	}
