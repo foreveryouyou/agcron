@@ -1,10 +1,10 @@
 # agcron
 
-`agcron` 是一个**分布式、基于 Redis 的定时任务库**。它在 [gocron](https://github.com/go-co-op/gocron) 之上，叠加了一层 **Redis 领导者选举（leader election）** 和 **共享任务存储（job store）**，使得一个由多个进程组成的集群里，每个被调度的任务在任意时刻都**只会在 Leader 实例上执行一次**——其余实例保持热备，Leader 宕机时自动接管，从而保证高可用与无重复执行。
+`agcron` 是一个**分布式、基于 Redis 的定时任务库**。它在 [gocron](https://github.com/go-co-op/gocron) 之上，叠加了一层 **Redis 领导者选举（leader election）** 和 **共享任务存储（job store）**，使得一个由多个进程组成的集群里，被调度的任务**在 Leader 实例上触发**——其余实例保持热备，Leader 宕机时自动接管。租约切换期间可能漏跑（不补跑、不重试），对重复或漏跑零容忍的业务请在任务侧做幂等。
 
 ## 核心特性
 
-- **Leader 选举**：基于 Redis `SET NX` + 心跳续期的分布式锁，集群中只有一个实例执行任务，其余实例热备。
+- **Leader 选举**：Lua 原子抢锁 / 续约 / 释放 + 单调 fencing token，`IsLeader` 校验 Redis 权威租约；集群中只有一个实例执行任务，其余实例热备。
 - **共享任务存储**：任务定义存放在共享存储（默认 Redis Hash，可替换为 MySQL / 内存等），所有实例收敛到同一任务集。
 - **运行时热更新**：通过 Admin API 增删改任务或启停任务，一次写入即对全集群生效（调度器 reconciler 周期对齐）。
 - **三种任务类型**：
@@ -12,7 +12,9 @@
   - `http`：对外发起 HTTP 请求任务。
   - `shell`：在 Leader 实例上通过系统 Shell（`/bin/sh -c`）执行命令，支持管道 / 重定向 / 环境变量，可配置工作目录与超时。
 - **可插拔存储**：`jobstore.Store` 是接口，默认 Redis 实现，另含 MySQL 实现示例，可自行扩展；额外实现可选的 `jobstore.Pager` 即可把筛选 / 排序 / 分页下推到自己的存储。
-- **Admin HTTP 控制面**：查看状态 / 列出任务（支持搜索、排序、分页）/ 创建 / 删除 / 启停任务。
+- **Admin HTTP 控制面**：查看状态 / 列出任务（支持搜索、排序、分页）/ 创建 / 删除 / 启停任务；可选 `AdminToken` 鉴权。
+- **超时与可观测**：任务 / HTTP / reconciler / 执行记录写入均有超时边界，gocron 内部错误接入自定义 logger，panic 与非 2xx 记为失败。
+- **默认安全**：`shell` 任务默认禁用（需 `AllowShell`），`/run` 仅 Leader 可用且有并发上限。
 
 ## 架构
 
@@ -98,23 +100,27 @@ func main() {
 
 ## 配置项（agcron.Config）
 
-| 字段         | 说明                                                         |
-| ------------ | ------------------------------------------------------------ |
-| `RedisAddr`  | Redis 地址，如 `localhost:6379`                              |
-| `RedisDb`    | Redis DB 编号，`<=0` 表示默认 DB 0                           |
-| `RedisPass`  | Redis 密码，可为空                                           |
-| `RedisUser`  | Redis 用户名，可为空（ACL 服务端需要时填写）                 |
-| `InstanceID` | 进程唯一标识，默认取主机名                                   |
-| `ElectorKey` | 领导者选举使用的 Redis key，默认 `{KeyPrefix}:leader`        |
-| `ElectorTTL` | 领导者锁 TTL，`<=0` 表示 10s                                 |
-| `Reconcile`  | reconciler 轮询间隔，`<=0` 表示 5s                           |
-| `Store`      | 任务存储，默认使用 Redis 实现；可传入自定义 `jobstore.Store` |
-| `Funcs`      | `executor.FuncRegistry`，按名称注册的 Go 函数任务            |
-| `Seed`       | 仅当存储为空时写入的初始化任务                               |
-| `AdminAddr`  | 非空时在该地址启动 Admin HTTP 服务                           |
+| 字段          | 说明                                                         |
+| ------------- | ------------------------------------------------------------ |
+| `RedisAddr`   | Redis 地址，如 `localhost:6379`                              |
+| `RedisDb`     | Redis DB 编号，`<=0` 表示默认 DB 0                           |
+| `RedisPass`   | Redis 密码，可为空                                           |
+| `RedisUser`   | Redis 用户名，可为空（ACL 服务端需要时填写）                 |
+| `InstanceID`  | 进程唯一标识，默认取主机名                                   |
+| `ElectorKey`  | 领导者选举使用的 Redis key，默认 `{RedisPrefix}agcron:leader`；同目录下另有 `:epoch` key 保存 fencing token |
+| `ElectorTTL`  | 领导者锁 TTL，`<=0` 表示 10s，小于 1s 会被钳到 1s            |
+| `Reconcile`   | reconciler 轮询间隔，`<=0` 表示 5s                           |
+| `Store`       | 任务存储，默认使用 Redis 实现；可传入自定义 `jobstore.Store` |
+| `Funcs`       | `executor.FuncRegistry`，按名称注册的 Go 函数任务            |
+| `Seed`        | 仅当存储为空时写入的初始化任务                               |
+| `AdminAddr`   | 非空时在该地址启动 Admin HTTP 服务                           |
 | `AdminPrefix` | Admin UI/API 的 URL 前缀，默认 `/agcron`；设为 `/` 可挂载在根路径 |
-| `Logger`     | 可选，自定义 `logx.Logger`；为 `nil` 时使用内置默认 logger    |
-| `KeyPrefix`  | 拼在固定层 `agcron` 之前的前缀（如 `"my:"` → `my:agcron:jobs`）；为空则直接用 `agcron:*`，多系统共用 Redis DB 时设不同值避免冲突 |
+| `AdminToken`  | 可选的 Admin 共享密钥；非空时整个 UI/API 需带 `X-Admin-Token`（或 `Authorization: Bearer`、`?token=`） |
+| `AllowShell`  | 是否允许 `shell` 任务，**默认 false**；开启后 Admin 可创建在 Leader 上执行任意命令的任务 |
+| `HTTPTimeout` | `http` 任务的客户端超时，`<=0` 表示 10s                      |
+| `JobTimeout`  | 传给任务函数 / HTTP / shell 的 ctx 超时，`<=0` 表示不限制     |
+| `Logger`      | 可选，自定义 `logx.Logger`；为 `nil` 时使用内置默认 logger    |
+| `RedisPrefix` | 拼在固定层 `agcron` 之前的前缀（如 `"my:"` → `my:agcron:jobs`）；为空则直接用 `agcron:*`，多系统共用 Redis DB 时设不同值避免冲突 |
 
 ### Engine 主要方法
 
@@ -140,6 +146,7 @@ type JobDef struct {
 	Enabled     bool            // 是否启用
 	Singleton   bool            // true => 防重叠：上一次未完成时跳过本次触发，结束后补跑一次
 	Func        string          // Type=="func" 时对应的函数名
+	FuncParam   Map             // 传给 func 任务的自定义参数（map[string]any）
 	HTTP        HTTPConfig      // Type=="http" 时的请求配置
 	Shell       ShellConfig     // Type=="shell" 时的命令配置
 }
@@ -175,7 +182,9 @@ jobstore.JobDef{
 
 ### shell 类型示例
 
-命令通过 `/bin/sh -c` 执行，因此支持管道、重定向与环境变量展开；超时后命令会被强制终止并记为失败：
+> 默认禁用，需在 `Config` 里设置 `AllowShell: true`（建议同时设置 `AdminToken`）。
+
+命令通过 `/bin/sh -c` 执行，因此支持管道、重定向与环境变量展开；超时后会杀掉整个进程组并记为失败，输出有 1MB 上限：
 
 ```go
 jobstore.JobDef{
@@ -209,8 +218,8 @@ type ExecutionRecord struct {
 	FinishedAt time.Time
 	Success    bool
 	Error      string    // 失败原因，成功时为空
+	Result     string    // func 返回值 / HTTP 响应体 / shell 输出（已截断）
 	HTTPStatus int       // HTTP 任务的状态码；func / shell 任务为 0
-	HTTPBody   string    // HTTP 任务的响应体 / shell 任务的命令输出（已截断）
 }
 ```
 
@@ -223,14 +232,15 @@ OnExecuted(ctx context.Context, rec ExecutionRecord) error
 LastExecution(ctx context.Context, jobID string) (ExecutionRecord, bool, error)
 ```
 
-- **Redis 存储**：使用独立 hash key `cron:executions`，按 `JobID` 覆盖。
+- **Redis 存储**：使用独立 hash key `{prefix}:executions`（默认 `agcron:executions`），按 `JobID` 覆盖。
 - **MySQL 存储**：使用独立表 `cron_executions`，随 `Migrate` 自动创建；该表与 `cron_jobs` 解耦，不影响既有 job 表结构。
+- 失败语义：HTTP 非 2xx、任务函数 panic、shell 被禁用或超时都会记为 `success=false`；响应体 / 命令输出在读取时即有上限，记录里只保留截断预览。
 
 Admin API 的 `/agcron/api/status`、`/agcron/api/jobs`、`/agcron/api/jobs/{id}` 会在每个任务对象中附带 `last_execution` 字段（无记录时省略）。例如：
 
 ```bash
 curl http://localhost:8080/agcron/api/jobs/job-http
-# => {"id":"job-http","name":"ping-echo",...,"last_execution":{"job_id":"job-http","success":true,"http_status":200,"http_body":"{\"ok\":true}","finished_at":"..."}}
+# => {"id":"job-http","name":"ping-echo",...,"last_execution":{"job_id":"job-http","success":true,"http_status":200,"result":"{\"ok\":true}","finished_at":"..."}}
 ```
 
 如需接入自定义存储，实现 `Store` 接口时一并实现 `OnExecuted` 与 `LastExecution` 即可。
@@ -245,15 +255,18 @@ curl http://localhost:8080/agcron/api/jobs/job-http
 | `GET`    | `/agcron/api/status`          | 返回当前实例、是否 Leader、全部任务；`?with_jobs=0` 只返回前两项 |
 | `GET`    | `/agcron/api/funcs`           | 返回已注册 Go 函数名列表（供 func 任务下拉选择）    |
 | `GET`    | `/agcron/api/jobs`            | 列出任务，支持 `q` / `sort` / `order` / `limit` / `offset`（见下） |
-| `POST`   | `/agcron/api/jobs`            | 创建 / 覆盖一个任务（body 为 `JobDef`，需含 `id`） |
+| `POST`   | `/agcron/api/jobs`            | 创建一个任务（body 为 `JobDef`，需含 `id`；已存在返回 409） |
+| `PUT`    | `/agcron/api/jobs/{id}`       | 更新已有任务（body 的 `id` 必须与路径一致）        |
 | `GET`    | `/agcron/api/jobs/{id}`       | 获取单个任务                                       |
 | `DELETE` | `/agcron/api/jobs/{id}`       | 删除任务                                           |
 | `POST`   | `/agcron/api/jobs/{id}/pause` | 暂停任务（`Enabled=false`）                        |
 | `POST`   | `/agcron/api/jobs/{id}/resume`| 恢复任务（`Enabled=true`）                         |
-| `POST`   | `/agcron/api/jobs/{id}/run`   | 立即触发一次执行（异步，立即返回；在收到请求的实例上触发，忽略暂停状态） |
+| `POST`   | `/agcron/api/jobs/{id}/run`   | 立即触发一次执行（异步，立即返回；**仅 Leader** 可触发，忽略暂停状态，并发上限 8，超限返回 429） |
 | `POST`   | `/agcron/api/echo`            | 示例 HTTP 任务的自带回显目标                       |
 
 > 任意实例收到写入请求后写入共享存储，reconciler 会在各实例上周期对齐，因此**单机写入即可收敛整个集群**。
+>
+> **安全提示**：`AdminToken` 为空时管理面不鉴权，请只在可信网络内监听；`AllowShell` 默认关闭，开启后管理面等同于 Leader 上的命令执行入口，务必与 `AdminToken` 同时使用。
 
 `GET /agcron/api/jobs` 支持搜索、排序与分页，参数全部可选：
 
@@ -263,7 +276,7 @@ curl http://localhost:8080/agcron/api/jobs/job-http
 | `sort`   | `name` | 排序字段：`name` 或 `id`                             |
 | `order`  | `asc`  | `asc` 或 `desc`                                      |
 | `limit`  | 不限   | 返回条数上限（最大 500）；不传即返回全部，保持旧行为 |
-| `offset` | `0`    | 跳过的条数                                           |
+| `offset` | `0`    | 跳过的条数；与 `limit` 都必须是非负整数，非法或负数返回 400 |
 
 响应体仍是任务数组（对旧调用方保持兼容），满足筛选条件的**总数**放在 `X-Total-Count` 响应头中，并已通过 `Access-Control-Expose-Headers` 暴露，跨域时前端也能读取：
 
@@ -285,7 +298,7 @@ curl http://localhost:8080/agcron/api/status
 # 新增一个任务
 curl -X POST http://localhost:8080/agcron/api/jobs \
   -H 'Content-Type: application/json' \
-  -d '{"id":"job-x","name":"demo","type":"func","schedule":"*/10 * * * * *","with_seconds":true,"enabled":true,"func":"sayHello"}'
+  -d '{"id":"job-x","name":"demo","type":"func","schedule":"*/10 * * * * *","withSeconds":true,"enabled":true,"func":"sayHello"}'
 
 # 暂停任务
 curl -X POST http://localhost:8080/agcron/api/jobs/job-x/pause
@@ -365,7 +378,7 @@ import (
 
 db, _ := sql.Open("mysql", "user:pass@tcp(localhost:3306)/cron?parseTime=true")
 store := mysqlstore.New(db, "cron_jobs")
-store.Migrate(ctx) // 首次创建表
+store.Migrate(ctx) // 首次创建表；旧表缺少 singleton/func_param/shell 列时自动补齐
 
 eng, _ := agcron.New(ctx, agcron.Config{
 	RedisAddr: "localhost:6379", // 领导者选举仍用 Redis
@@ -425,11 +438,13 @@ INSTANCE_ID=cron-a REDIS_ADDR=localhost:6379 go run .
 
 ## 工作原理简述
 
-1. 每个实例启动时创建一个 `RedisElector`，通过 `SET NX` 竞选领导权并周期性续期；只有持有锁的实例为 Leader。
-2. `Scheduler` 内置 reconciler，按 `Reconcile` 间隔从共享存储 `List` 全部任务，并与本地 gocron 收敛（新增 / 更新 / 删除）。
-3. gocron 通过 `Elector` 接口判断当前是否 Leader，仅在 Leader 上真正触发 `Executor.Run`。
-4. `Executor.Run` 重新从存储读取任务定义（因此启停立即生效），按 `Type` 执行 Go 函数、HTTP 请求或 Shell 命令。
-5. 任意实例通过 Admin API 写入存储后，所有实例在下一个 reconciler 周期对齐，实现集群一致。
+1. 每个实例启动时创建一个 `RedisElector`，用 Lua 脚本原子完成抢锁（`SET NX` + `INCR` 生成 fencing token）与租约续期（比对 owner 后 `PEXPIRE`）；只有持有锁的实例为 Leader。`Close` 也只删除属于自己的锁。
+2. `Scheduler` 内置 reconciler，按 `Reconcile` 间隔从共享存储 `List` 全部任务（单次读取有 5s 超时），并与本地 gocron 收敛（新增 / 更新 / 删除）。
+3. gocron 通过 `Elector` 接口判断当前是否 Leader，`IsLeader` 不只查本地标志，还会向 Redis 确认租约仍属于自己；任务函数执行前再做一次 lease 校验，避免排队 / singleton 任务的滞后判定。可用 `elector.FencingToken()` 让下游拒绝旧 Leader 的写入。
+4. `Executor.Run` 重新从存储读取任务定义（因此启停立即生效），按 `Type` 执行 Go 函数、HTTP 请求或 Shell 命令；任务 ctx 可配 `JobTimeout`，panic 会降级为失败执行记录。
+5. 任意实例通过 Admin API 写入存储后，所有实例在下一个 reconciler 周期对齐，实现集群一致。写入前会校验 cron 表达式与 shell 任务开关。
+
+> 语义边界：Leader 切换期间仍可能**漏跑**（无补跑 / 无重试），且本库不提供跨任务的 exactly-once 事务保证；对重复或漏跑零容忍的业务请在任务侧做幂等。
 
 ## 自定义 Logger
 

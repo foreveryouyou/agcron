@@ -8,7 +8,7 @@
 //	eng, err := agcron.New(ctx, agcron.Config{
 //		RedisAddr: "localhost:6379",
 //		InstanceID: "node-1",
-//		Funcs:      agcron.FuncRegistry{"sayHello": sayHello},
+//		Funcs:      executor.FuncRegistry{"sayHello": sayHello},
 //		Seed:       []jobstore.JobDef{ /* ... */ },
 //	})
 //	if err != nil { log.Fatal(err) }
