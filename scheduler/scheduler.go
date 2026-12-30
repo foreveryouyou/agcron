@@ -7,6 +7,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -56,8 +57,22 @@ type Scheduler struct {
 // New constructs a Scheduler. interval controls how often the reconciler polls
 // the store; pass <=0 for the 5s default. log is optional; a nil value uses the
 // logx.Default logger.
+// gocronLogger forwards gocron's internal logs (cron parse failures, recovered
+// panics, executor errors) to the caller's logger. gocron defaults to a no-op
+// logger, which made those failures invisible.
+type gocronLogger struct{ l logx.Logger }
+
+func (l gocronLogger) Debug(msg string, args ...any) { l.l.Debugf("[gocron] %s %v", msg, fmt.Sprint(args...)) }
+func (l gocronLogger) Info(msg string, args ...any)  { l.l.Infof("[gocron] %s %v", msg, fmt.Sprint(args...)) }
+func (l gocronLogger) Warn(msg string, args ...any)  { l.l.Warnf("[gocron] %s %v", msg, fmt.Sprint(args...)) }
+func (l gocronLogger) Error(msg string, args ...any) { l.l.Errorf("[gocron] %s %v", msg, fmt.Sprint(args...)) }
+
 func New(store jobstore.Store, exec *executor.Executor, e *elector.RedisElector, interval time.Duration, log logx.Logger) (*Scheduler, error) {
-	g, err := gocron.NewScheduler(gocron.WithDistributedElector(e))
+	lg := logx.With(log)
+	g, err := gocron.NewScheduler(
+		gocron.WithDistributedElector(e),
+		gocron.WithLogger(gocronLogger{l: lg}),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +85,7 @@ func New(store jobstore.Store, exec *executor.Executor, e *elector.RedisElector,
 		exec:     exec,
 		elect:    e,
 		interval: interval,
-		log:      logx.With(log),
+		log:      lg,
 		local:    make(map[string]localEntry),
 		stopCh:   make(chan struct{}),
 		runs:     make(chan struct{}, maxManualRuns),
