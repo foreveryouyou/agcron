@@ -113,14 +113,25 @@ func (e *Executor) ForceRun(ctx context.Context, jobID string) {
 	e.run(ctx, jobID, true)
 }
 
+// run wraps runInner with a panic barrier. Without it a panic in user code is
+// swallowed by gocron's own recover before finish() can write anything, so the
+// admin API keeps showing the previous successful execution as "last result".
 func (e *Executor) run(ctx context.Context, jobID string, force bool) {
-	started := time.Now()
 	rec := jobstore.ExecutionRecord{
 		JobID:     jobID,
 		Instance:  e.instID,
-		StartedAt: started,
+		StartedAt: time.Now(),
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			e.log.Errorf("[exec %s] job %s panicked: %v", e.instID, jobID, r)
+			e.finish(rec, jobstore.JobDef{ID: jobID}, false, fmt.Errorf("panic: %v", r), 0, "")
+		}
+	}()
+	e.runInner(ctx, jobID, force, rec)
+}
 
+func (e *Executor) runInner(ctx context.Context, jobID string, force bool, rec jobstore.ExecutionRecord) {
 	d, ok, err := e.store.Get(ctx, jobID)
 	if err != nil {
 		e.log.Errorf("[exec %s] get %s error: %v", e.instID, jobID, err)
