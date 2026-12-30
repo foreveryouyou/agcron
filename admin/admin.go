@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/foreveryouyou/agcron/elector"
 	"github.com/foreveryouyou/agcron/jobstore"
@@ -279,6 +280,13 @@ func (a *API) jobByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
+	case "history":
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		a.history(w, r, jobID)
+		return
 	case "pause", "resume", "run":
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -373,6 +381,78 @@ func (a *API) setEnabled(w http.ResponseWriter, r *http.Request, id string, enab
 		return
 	}
 	writeJSON(w, 200, d)
+}
+
+// history returns a job's execution records, newest first, optionally bounded
+// by since/until and limit. Storage failures surface as 500 rather than an
+// empty list, so monitoring cannot mistake an outage for "no history".
+func (a *API) history(w http.ResponseWriter, r *http.Request, jobID string) {
+	opts, err := historyOptions(r)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	recs, err := a.store.ExecutionHistory(r.Context(), jobID, opts)
+	if err != nil {
+		a.log.Errorf("[admin] history of %s error: %v", jobID, err)
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	if recs == nil {
+		recs = []jobstore.ExecutionRecord{}
+	}
+	writeJSON(w, 200, recs)
+}
+
+// historyOptions parses the history endpoint's query parameters:
+//
+//	limit   max records to return; omitted or 0 uses jobstore's default, values
+//	        above MaxHistoryLimit are truncated by Normalize.
+//	since   lower bound on created_at (inclusive).
+//	until   upper bound on created_at (inclusive).
+//
+// Both timestamps accept RFC3339 (with optional fractional seconds) as well as
+// local wall-clock forms like "2006-01-02 15:04:05" or "2006-01-02T15:04".
+func historyOptions(r *http.Request) (jobstore.HistoryOptions, error) {
+	q := r.URL.Query()
+	var opts jobstore.HistoryOptions
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return opts, fmt.Errorf("invalid limit: %q", raw)
+		}
+		opts.Limit = n
+	}
+	var err error
+	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
+		opts.Since, err = parseHistoryTime(raw)
+		if err != nil {
+			return opts, fmt.Errorf("invalid since: %w", err)
+		}
+	}
+	if raw := strings.TrimSpace(q.Get("until")); raw != "" {
+		opts.Until, err = parseHistoryTime(raw)
+		if err != nil {
+			return opts, fmt.Errorf("invalid until: %w", err)
+		}
+	}
+	if !opts.Since.IsZero() && !opts.Until.IsZero() && opts.Since.After(opts.Until) {
+		return opts, fmt.Errorf("since must not be after until")
+	}
+	return opts.Normalize(), nil
+}
+
+func parseHistoryTime(raw string) (time.Time, error) {
+	for _, layout := range []string{
+		time.RFC3339Nano, time.RFC3339,
+		"2006-01-02T15:04:05", "2006-01-02 15:04:05.999", "2006-01-02 15:04:05",
+		"2006-01-02T15:04", "2006-01-02 15:04",
+	} {
+		if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("expected RFC3339 or YYYY-MM-DD HH:MM:SS")
 }
 
 // listOptions parses the list endpoint's paging / filter / sort parameters:

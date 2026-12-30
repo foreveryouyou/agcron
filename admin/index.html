@@ -142,7 +142,7 @@
   thead th:nth-child(4) { width: 16%; }
   thead th:nth-child(5) { width: 22%; }
   thead th:nth-child(6) { width: 64px; }
-  thead th:nth-child(7) { width: 180px; }
+  thead th:nth-child(7) { width: 232px; }
   tbody td {
     padding: 10px 14px;
     border-bottom: 1px solid #f0f3f9;
@@ -283,6 +283,35 @@
     padding-top: 14px;
     border-top: 1px solid #f0f3f9;
   }
+
+  /* execution history modal */
+  .modal-box.history-box { max-width: 780px; }
+  .history-filter {
+    display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end;
+    flex: 0 0 auto;
+    margin-bottom: 14px; padding-bottom: 12px;
+    border-bottom: 1px solid #f0f3f9;
+  }
+  .history-filter label { margin: 0; font-size: 12px; color: var(--muted); }
+  .history-filter input {
+    display: block; margin-top: 4px; padding: 6px 8px;
+    border: 1px solid var(--border); border-radius: 7px;
+    font-size: 12px; font-family: inherit; background: #fff; color: var(--text);
+    outline: none;
+  }
+  .history-filter input:focus { border-color: var(--primary); }
+  .history-filter #hLimit { width: 88px; }
+  .history-body { max-height: 55vh; overflow-y: auto; flex: 1 1 auto; min-height: 0; }
+  .history-row {
+    padding: 10px 2px; border-bottom: 1px solid #f0f3f9;
+    display: grid; grid-template-columns: 168px 62px 1fr; gap: 10px; align-items: start;
+    font-size: 12px;
+  }
+  .history-row:last-child { border-bottom: none; }
+  .history-row .h-time { font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .history-row .h-meta { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .history-row .h-detail { overflow-wrap: anywhere; }
+  .history-empty { padding: 28px 0; text-align: center; color: var(--muted); }
 
   /* toasts */
   #toasts {
@@ -542,6 +571,26 @@
   </div>
 </div>
 
+<div id="historyModal" class="modal hidden">
+  <div class="modal-box history-box">
+    <div class="modal-head">
+      <h3 id="historyTitle">执行历史</h3>
+      <button class="x" id="closeHistory" title="关闭">&times;</button>
+    </div>
+    <div class="history-filter">
+      <label>起始时间<input type="datetime-local" id="hSince"></label>
+      <label>结束时间<input type="datetime-local" id="hUntil"></label>
+      <label>条数<input type="number" id="hLimit" min="1" max="1000" value="50"></label>
+      <button type="button" class="btn primary" id="hQuery">查询</button>
+    </div>
+    <div id="historyBody" class="history-body"></div>
+    <div class="modal-foot">
+      <span class="muted" id="historyCount"></span>
+      <button type="button" class="btn" id="historyCloseFoot">关闭</button>
+    </div>
+  </div>
+</div>
+
 <div id="toasts"></div>
 
 <script>
@@ -662,6 +711,7 @@ function actionsCell(j) {
   const id = esc(j.id);
   return '<div class="actions">'
     + '<button class="btn sm" data-action="run" data-id="' + id + '" title="立即执行一次">执行</button>'
+    + '<button class="btn sm" data-action="history" data-id="' + id + '" title="查看执行历史">历史</button>'
     + '<button class="btn sm" data-action="edit" data-id="' + id + '">编辑</button>'
     + '<button class="btn sm danger" data-action="delete" data-id="' + id + '">删除</button>'
     + '</div>';
@@ -771,6 +821,9 @@ async function onAction(ev) {
       if (!confirm('确定立即执行任务「' + id + '」？')) return;
       await api('api/jobs/' + encodeURIComponent(id) + '/run', 'POST');
       toast('已触发任务「' + id + '」执行');
+    } else if (action === 'history') {
+      openHistory(jobs.find(j => j.id === id) || { id: id, name: id });
+      return;
     } else if (action === 'edit') {
       openModal(jobs.find(j => j.id === id));
       return;
@@ -907,11 +960,85 @@ function jobFromForm() {
   return job;
 }
 
+/* ---------- execution history modal ---------- */
+
+let historyJobId = null;
+
+function openHistory(job) {
+  historyJobId = job.id;
+  $('#historyTitle').textContent = '执行历史 · ' + job.name + ' (' + job.id + ')';
+  $('#hSince').value = '';
+  $('#hUntil').value = '';
+  $('#hLimit').value = '50';
+  $('#historyBody').innerHTML = '<div class="history-empty">加载中…</div>';
+  $('#historyCount').textContent = '';
+  $('#historyModal').classList.remove('hidden');
+  loadHistory();
+}
+
+function closeHistory() {
+  $('#historyModal').classList.add('hidden');
+}
+
+function historyQuery() {
+  const p = new URLSearchParams();
+  const limit = parseInt($('#hLimit').value, 10);
+  if (!isNaN(limit) && limit > 0) p.set('limit', String(limit));
+  if ($('#hSince').value) p.set('since', $('#hSince').value);
+  if ($('#hUntil').value) p.set('until', $('#hUntil').value);
+  return p.toString();
+}
+
+function historyRow(ex) {
+  const ok = !!ex.success;
+  const detail = [];
+  if (ex.http_status) detail.push('<span class="badge http">HTTP ' + esc(ex.http_status) + '</span>');
+  if (ex.error) detail.push('<div class="err" title="' + esc(ex.error) + '">' + esc(ex.error) + '</div>');
+  if (ex.result && ex.result.trim()) {
+    detail.push('<div class="result-text" title="' + esc(ex.result) + '">' + esc(ex.result) + '</div>');
+  }
+  const meta = [];
+  if (ex.instance) meta.push('实例 ' + esc(ex.instance));
+  if (ex.started_at) meta.push('开始 ' + esc(fmtTime(ex.started_at)));
+  if (ex.finished_at) meta.push('结束 ' + esc(fmtTime(ex.finished_at)));
+  const timeStr = fmtTime(ex.created_at || ex.finished_at || ex.started_at);
+  return '<div class="history-row">'
+    + '<div><div class="h-time">' + esc(timeStr) + '</div>'
+    + (meta.length ? '<div class="h-meta">' + meta.join(' · ') + '</div>' : '') + '</div>'
+    + '<div>' + badge(ok ? 'success' : 'fail', ok ? '成功' : '失败') + '</div>'
+    + '<div class="h-detail">' + (detail.length ? detail.join(' ') : '<span class="muted">—</span>') + '</div>'
+    + '</div>';
+}
+
+async function loadHistory() {
+  if (!historyJobId) return;
+  const qs = historyQuery();
+  try {
+    const recs = await api('api/jobs/' + encodeURIComponent(historyJobId) + '/history' + (qs ? '?' + qs : ''));
+    const list = Array.isArray(recs) ? recs : [];
+    $('#historyBody').innerHTML = list.length
+      ? list.map(historyRow).join('')
+      : '<div class="history-empty">暂无执行历史</div>';
+    const limit = parseInt($('#hLimit').value, 10);
+    const truncated = !isNaN(limit) && limit > 0 && list.length >= limit;
+    $('#historyCount').textContent = '共 ' + list.length + ' 条' + (truncated ? '（可能已截断）' : '');
+  } catch (e) {
+    $('#historyBody').innerHTML = '<div class="history-empty">加载失败：' + esc(e.message) + '</div>';
+    $('#historyCount').textContent = '';
+  }
+}
+
 /* ---------- wire up ---------- */
 
 $('#newJob').addEventListener('click', () => openModal(null));
 $('#closeModal').addEventListener('click', closeModal);
 $('#cancelBtn').addEventListener('click', closeModal);
+$('#closeHistory').addEventListener('click', closeHistory);
+$('#historyCloseFoot').addEventListener('click', closeHistory);
+$('#hQuery').addEventListener('click', loadHistory);
+for (const sel of ['#hSince', '#hUntil', '#hLimit']) {
+  $(sel).addEventListener('keydown', e => { if (e.key === 'Enter') loadHistory(); });
+}
 //$('#modal').addEventListener('click', e => { if (e.target === $('#modal')) closeModal(); });
 //document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 $('#fType').addEventListener('change', syncType);

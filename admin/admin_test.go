@@ -2,8 +2,10 @@ package admin_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -135,5 +137,78 @@ func TestStatusReportsStoreFailure(t *testing.T) {
 	_ = rdb.Close() // force the store read to fail
 	if w := request(api.Mux(), http.MethodGet, "/agcron/api/status", "", nil); w.Code != 500 {
 		t.Fatalf("status with broken store -> %d, want 500", w.Code)
+	}
+}
+
+func TestJobHistoryEndpoint(t *testing.T) {
+	api, store, rdb := newAPI(t)
+	mux := api.Mux()
+	ctx := context.Background()
+	base := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		if err := store.OnExecuted(ctx, jobstore.ExecutionRecord{
+			JobID:      "job-1",
+			JobName:    "demo",
+			StartedAt:  base.Add(time.Duration(i) * time.Minute),
+			FinishedAt: base.Add(time.Duration(i) * time.Minute),
+			CreatedAt:  base.Add(time.Duration(i) * time.Minute),
+			Success:    i != 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	get := func(path string) []jobstore.ExecutionRecord {
+		t.Helper()
+		w := request(mux, http.MethodGet, path, "", nil)
+		if w.Code != 200 {
+			t.Fatalf("GET %s -> %d (%s), want 200", path, w.Code, w.Body.String())
+		}
+		var recs []jobstore.ExecutionRecord
+		if err := json.Unmarshal(w.Body.Bytes(), &recs); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return recs
+	}
+
+	all := get("/agcron/api/jobs/job-1/history")
+	if len(all) != 3 || !all[0].CreatedAt.After(all[1].CreatedAt) || !all[1].CreatedAt.After(all[2].CreatedAt) {
+		t.Fatalf("history order = %+v, want newest first", all)
+	}
+	limited := get("/agcron/api/jobs/job-1/history?limit=2")
+	if len(limited) != 2 || !limited[0].CreatedAt.Equal(all[0].CreatedAt) {
+		t.Fatalf("limit=2 -> %+v", limited)
+	}
+	filtered := get("/agcron/api/jobs/job-1/history?since=" +
+		url.QueryEscape(base.Add(time.Minute).Format(time.RFC3339)) + "&until=" +
+		url.QueryEscape(base.Add(2*time.Minute).Format(time.RFC3339)))
+	if len(filtered) != 2 {
+		t.Fatalf("since/until filter -> %d records, want 2", len(filtered))
+	}
+	wall := get("/agcron/api/jobs/job-1/history?since=" +
+		url.QueryEscape(base.Add(2*time.Minute).In(time.Local).Format("2006-01-02 15:04:05")))
+	if len(wall) != 1 {
+		t.Fatalf("wall-clock since -> %d records, want 1", len(wall))
+	}
+	if recs := get("/agcron/api/jobs/missing/history"); len(recs) != 0 {
+		t.Fatalf("missing job history -> %+v, want []", recs)
+	}
+
+	for _, q := range []string{"limit=-1", "limit=abc", "since=not-a-time", "until=bad",
+		"since=" + url.QueryEscape(base.Add(2*time.Minute).Format(time.RFC3339)) +
+			"&until=" + url.QueryEscape(base.Format(time.RFC3339))} {
+		if w := request(mux, http.MethodGet, "/agcron/api/jobs/job-1/history?"+q, "", nil); w.Code != 400 {
+			t.Fatalf("%s -> %d, want 400", q, w.Code)
+		}
+	}
+	if w := request(mux, http.MethodPost, "/agcron/api/jobs/job-1/history", "", nil); w.Code != 405 {
+		t.Fatalf("POST /history -> %d, want 405", w.Code)
+	}
+	if w := request(mux, http.MethodGet, "/agcron/api/jobs/job-1/other/run", "", nil); w.Code != 404 {
+		t.Fatalf("unknown action -> %d, want 404", w.Code)
+	}
+	_ = rdb.Close()
+	if w := request(mux, http.MethodGet, "/agcron/api/jobs/job-1/history", "", nil); w.Code != 500 {
+		t.Fatalf("history with broken store -> %d, want 500", w.Code)
 	}
 }

@@ -264,8 +264,11 @@ curl http://localhost:8080/agcron/api/jobs/job-http
 | `POST`   | `/agcron/api/jobs/{id}/pause` | 暂停任务（`Enabled=false`）                        |
 | `POST`   | `/agcron/api/jobs/{id}/resume`| 恢复任务（`Enabled=true`）                         |
 | `POST`   | `/agcron/api/jobs/{id}/run`   | 立即触发一次执行（异步，立即返回；**仅 Leader** 可触发，忽略暂停状态，并发上限 8，超限返回 429） |
+| `GET`    | `/agcron/api/jobs/{id}/history` | 查询执行历史（最新在前，支持 `since` / `until` / `limit`） |
 | `POST`   | `/agcron/api/echo`            | 示例 HTTP 任务的自带回显目标                       |
 
+> `/history` 的 `since`/`until` 接受 RFC3339 或 `YYYY-MM-DD HH:MM:SS`（按本地时区），`limit` 默认 100、上限 1000；内嵌 Web UI 的任务行「历史」按钮即调用该接口查看执行流水。
+>
 > 任意实例收到写入请求后写入共享存储，reconciler 会在各实例上周期对齐，因此**单机写入即可收敛整个集群**。
 >
 > **安全提示**：`AdminToken` 为空时管理面不鉴权，请只在可信网络内监听；`AllowShell` 默认关闭，开启后管理面等同于 Leader 上的命令执行入口，务必与 `AdminToken` 同时使用。
