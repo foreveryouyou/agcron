@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	// Register the MySQL driver.
@@ -53,9 +54,11 @@ var (
 	_ jobstore.Pager = (*Store)(nil)
 )
 
+// jobColumns is the single source of truth for the column order used by every
+// SELECT and by scanJobRow.
+const jobColumns = "id, name, type, schedule, with_seconds, enabled, singleton, func_name, func_param, http, shell"
+
 // DDL is the recommended table schema for job definitions.
-// For tables created by an older version (before the shell column existed),
-// run: ALTER TABLE cron_jobs ADD COLUMN shell JSON NULL AFTER http;
 const DDL = `
 CREATE TABLE IF NOT EXISTS cron_jobs (
     id           VARCHAR(128) NOT NULL,
@@ -64,7 +67,9 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
     schedule     VARCHAR(128) NOT NULL,
     with_seconds TINYINT(1)   NOT NULL DEFAULT 0,
     enabled      TINYINT(1)   NOT NULL DEFAULT 1,
+    singleton    TINYINT(1)   NOT NULL DEFAULT 0,
     func_name    VARCHAR(255) NOT NULL DEFAULT '',
+    func_param   JSON         NULL,
     http         JSON         NULL,
     shell        JSON         NULL,
     PRIMARY KEY (id)
@@ -88,20 +93,53 @@ CREATE TABLE IF NOT EXISTS cron_executions (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 `
 
-// Migrate creates the job table (and the executions table) if they do not exist.
+// addColumns lists columns introduced after the first release. Migrate adds
+// them to pre-existing tables so older deployments keep working.
+var addColumns = []struct {
+	name string
+	ddl  string
+}{
+	{"singleton", "singleton TINYINT(1) NOT NULL DEFAULT 0"},
+	{"func_param", "func_param JSON NULL"},
+	{"shell", "shell JSON NULL"},
+}
+
+var tableIdent = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// Migrate creates the job table (and the executions table) if they do not
+// exist, then adds any column missing from an older deployment's job table.
 func (s *Store) Migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, DDL); err != nil {
+	if !tableIdent.MatchString(s.table) {
+		return fmt.Errorf("mysqlstore: invalid table name %q", s.table)
+	}
+	// DDL documents the canonical cron_jobs schema; honour a custom table name
+	// by substituting it (the name was validated above).
+	ddl := strings.Replace(DDL, "cron_jobs", s.table, 1)
+	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("mysqlstore: migrate jobs: %w", err)
 	}
 	if _, err := s.db.ExecContext(ctx, execDDL); err != nil {
 		return fmt.Errorf("mysqlstore: migrate executions: %w", err)
 	}
+	for _, col := range addColumns {
+		var n int
+		err := s.db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+			s.table, col.name).Scan(&n)
+		if err != nil {
+			return fmt.Errorf("mysqlstore: inspect column %s: %w", col.name, err)
+		}
+		if n == 0 {
+			if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+s.table+" ADD COLUMN "+col.ddl); err != nil {
+				return fmt.Errorf("mysqlstore: add column %s: %w", col.name, err)
+			}
+		}
+	}
 	return nil
 }
 
 func (s *Store) List(ctx context.Context) (map[string]jobstore.JobDef, error) {
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT id, name, type, schedule, with_seconds, enabled, func_name, http, shell FROM "+s.table)
+	rows, err := s.db.QueryContext(ctx, "SELECT "+jobColumns+" FROM "+s.table)
 	if err != nil {
 		return nil, fmt.Errorf("mysqlstore: list: %w", err)
 	}
@@ -158,7 +196,7 @@ func (s *Store) ListPage(ctx context.Context, opts jobstore.ListOptions) (jobsto
 
 	// "id ASC" is a stable tie-breaker that matches jobstore.SortJobs, so paging
 	// never skips or repeats a row when the primary column has duplicates.
-	query := "SELECT id, name, type, schedule, with_seconds, enabled, func_name, http, shell FROM " +
+	query := "SELECT " + jobColumns + " FROM " +
 		s.table + where + " ORDER BY " + col + " " + dir + ", id ASC"
 	pageArgs := args
 	if opts.Limit > 0 {
@@ -172,7 +210,11 @@ func (s *Store) ListPage(ctx context.Context, opts jobstore.ListOptions) (jobsto
 	}
 	defer rows.Close()
 
-	out := make([]jobstore.JobDef, 0, opts.Limit)
+	capHint := opts.Limit
+	if capHint < 0 {
+		capHint = 0
+	}
+	out := make([]jobstore.JobDef, 0, capHint)
 	for rows.Next() {
 		d, err := scanJob(rows)
 		if err != nil {
@@ -188,7 +230,7 @@ func (s *Store) ListPage(ctx context.Context, opts jobstore.ListOptions) (jobsto
 
 func (s *Store) Get(ctx context.Context, id string) (jobstore.JobDef, bool, error) {
 	row := s.db.QueryRowContext(ctx,
-		"SELECT id, name, type, schedule, with_seconds, enabled, func_name, http, shell FROM "+s.table+" WHERE id = ?", id)
+		"SELECT "+jobColumns+" FROM "+s.table+" WHERE id = ?", id)
 
 	var d jobstore.JobDef
 	err := scanJobRow(row, &d)
@@ -210,16 +252,22 @@ func (s *Store) Put(ctx context.Context, d jobstore.JobDef) error {
 	if err != nil {
 		return fmt.Errorf("mysqlstore: marshal shell: %w", err)
 	}
+	paramRaw, err := json.Marshal(d.FuncParam)
+	if err != nil {
+		return fmt.Errorf("mysqlstore: marshal func_param: %w", err)
+	}
 
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO `+s.table+`
-		 (id, name, type, schedule, with_seconds, enabled, func_name, http, shell)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 (id, name, type, schedule, with_seconds, enabled, singleton, func_name, func_param, http, shell)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON DUPLICATE KEY UPDATE
 		 name = VALUES(name), type = VALUES(type), schedule = VALUES(schedule),
 		 with_seconds = VALUES(with_seconds), enabled = VALUES(enabled),
-		 func_name = VALUES(func_name), http = VALUES(http), shell = VALUES(shell)`,
-		d.ID, d.Name, string(d.Type), d.Schedule, d.WithSeconds, d.Enabled, d.Func, httpRaw, shellRaw)
+		 singleton = VALUES(singleton), func_name = VALUES(func_name),
+		 func_param = VALUES(func_param), http = VALUES(http), shell = VALUES(shell)`,
+		d.ID, d.Name, string(d.Type), d.Schedule, d.WithSeconds, d.Enabled, d.Singleton,
+		d.Func, paramRaw, httpRaw, shellRaw)
 	if err != nil {
 		return fmt.Errorf("mysqlstore: put %q: %w", d.ID, err)
 	}
@@ -306,11 +354,13 @@ func scanJobRow(rs rowScanner, d *jobstore.JobDef) error {
 	var (
 		typ      string
 		funcName string
+		paramRaw []byte
 		httpRaw  []byte
 		shellRaw []byte
 	)
 
-	err := rs.Scan(&d.ID, &d.Name, &typ, &d.Schedule, &d.WithSeconds, &d.Enabled, &funcName, &httpRaw, &shellRaw)
+	err := rs.Scan(&d.ID, &d.Name, &typ, &d.Schedule, &d.WithSeconds, &d.Enabled,
+		&d.Singleton, &funcName, &paramRaw, &httpRaw, &shellRaw)
 	if err != nil {
 		return err // callers translate sql.ErrNoRows into ok=false
 	}
@@ -321,6 +371,11 @@ func scanJobRow(rs rowScanner, d *jobstore.JobDef) error {
 	// A NULL JSON column surfaces as an empty byte slice; JSON `null` unmarshals
 	// to the zero value of HTTPConfig/ShellConfig. Either way we end up with a
 	// sane default.
+	if len(paramRaw) > 0 {
+		if err := json.Unmarshal(paramRaw, &d.FuncParam); err != nil {
+			return fmt.Errorf("mysqlstore: unmarshal func_param: %w", err)
+		}
+	}
 	if len(httpRaw) > 0 {
 		if err := json.Unmarshal(httpRaw, &d.HTTP); err != nil {
 			return fmt.Errorf("mysqlstore: unmarshal http: %w", err)
