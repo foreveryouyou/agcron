@@ -32,6 +32,8 @@ func main() {
 		Reconcile:   5 * time.Second,
 		AdminAddr:   adminAddr,
 		AdminPrefix: "/agcron",
+		AdminUser:   "",
+		AdminToken:  "",
 		AllowShell:  true, // demo includes a shell job; never enable on an exposed admin port
 		Funcs: executor.FuncRegistry{
 			"sayHello": func(ctx context.Context, j jobstore.JobDef) (string, error) {

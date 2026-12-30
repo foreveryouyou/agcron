@@ -63,6 +63,8 @@ func main() {
 		Store:       store, // custom store replaces the default Redis store
 		AdminAddr:   adminAddr,
 		AdminPrefix: "/agcron",
+		AdminUser:   "",
+		AdminToken:  "",
 		Funcs: executor.FuncRegistry{
 			"sayHello": func(ctx context.Context, j jobstore.JobDef) (string, error) {
 				log.Printf("[func sayHello] job %q executed", j.Name)
