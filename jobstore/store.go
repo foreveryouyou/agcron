@@ -53,10 +53,36 @@ type ExecutionRecord struct {
 	Instance   string    `json:"instance"`              // instanceID that ran the job (the leader)
 	StartedAt  time.Time `json:"started_at"`            // when the run began
 	FinishedAt time.Time `json:"finished_at"`           // when the run completed
+	CreatedAt  time.Time `json:"created_at,omitempty"`  // when the record was persisted (history tables partition on this)
 	Success    bool      `json:"success"`               // true when the run succeeded
 	Error      string    `json:"error,omitempty"`       // failure reason; empty on success
 	Result     string    `json:"result,omitempty"`      // outcome returned by a func job / HTTP response body (truncated)
 	HTTPStatus int       `json:"http_status,omitempty"` // HTTP status; 0 for func jobs
+}
+
+const (
+	// DefaultHistoryLimit is used when HistoryOptions.Limit <= 0.
+	DefaultHistoryLimit = 100
+	// MaxHistoryLimit caps a single history query regardless of the requested limit.
+	MaxHistoryLimit = 1000
+)
+
+// HistoryOptions filters a job's execution history. Since/Until bound created_at
+// (inclusive) and let partitioned backends prune partitions.
+type HistoryOptions struct {
+	Since time.Time // optional lower bound on created_at
+	Until time.Time // optional upper bound on created_at
+	Limit int       // max records returned, newest first; <=0 => DefaultHistoryLimit
+}
+
+func (o HistoryOptions) normalize() HistoryOptions {
+	if o.Limit <= 0 {
+		o.Limit = DefaultHistoryLimit
+	}
+	if o.Limit > MaxHistoryLimit {
+		o.Limit = MaxHistoryLimit
+	}
+	return o
 }
 
 type JobType string
