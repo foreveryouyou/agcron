@@ -19,12 +19,14 @@ package agcron
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -77,6 +79,7 @@ type Engine struct {
 	sched   *scheduler.Scheduler
 	admin   *admin.API
 	log     logx.Logger
+	adminSrv atomic.Pointer[http.Server] // set when Start serves the admin API itself
 
 	stopOnce   sync.Once
 	signalStop context.CancelFunc
@@ -165,9 +168,18 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 func (e *Engine) Start(ctx context.Context, signals ...os.Signal) {
 	e.sched.Start()
 	if e.cfg.AdminAddr != "" {
+		srv := &http.Server{
+			Addr:              e.cfg.AdminAddr,
+			Handler:           e.admin.Mux(),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		e.adminSrv.Store(srv)
 		go func() {
 			e.log.Infof("[%s] admin on %s%s", e.cfg.InstanceID, e.cfg.AdminAddr, e.admin.Prefix())
-			if err := http.ListenAndServe(e.cfg.AdminAddr, e.admin.Mux()); err != nil {
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				e.log.Errorf("admin http error: %v", err)
 			}
 		}()
@@ -199,6 +211,13 @@ func (e *Engine) Stop() {
 		e.log.Infof("[%s] stopping engine", e.cfg.InstanceID)
 		if e.signalStop != nil {
 			e.signalStop()
+		}
+		if srv := e.adminSrv.Load(); srv != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				e.log.Errorf("[%s] admin shutdown error: %v", e.cfg.InstanceID, err)
+			}
+			cancel()
 		}
 		e.sched.Stop()
 		e.elector.Close()
