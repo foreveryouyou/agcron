@@ -235,7 +235,7 @@ ExecutionHistory(ctx context.Context, jobID string, opts HistoryOptions) ([]Exec
 ```
 
 - **Redis 存储**：最近一次写入 hash key `{prefix}:executions`（默认 `agcron:executions`）；历史写入 list `{prefix}:history:{jobID}`，最多保留 `MaxHistoryLimit`（1000）条。
-- **MySQL 存储**：三张表由 `Migrate` 一次创建，表名前缀默认 `ag_`，可通过 `mysqlstore.WithPrefix` 自定义：`{prefix}cron_jobs`（任务定义，自增 `id` 主键 + `job_id` 唯一键 + `created_at`/`updated_at`）、`{prefix}cron_executions`（最近一次，`job_id` 主键）、`{prefix}cron_execution_history`（执行历史，按 `MONTH(created_at)` 预分区 `p01`–`p12` + `pmax`，无主键，按 `created_at` 滚动淘汰需自行定期清理）。`OnExecuted` 在同一事务中双写最近一次与历史表。
+- **MySQL 存储**：三张表由 `Migrate` 一次创建，表名前缀默认 `ag_`，可通过 `mysqlstore.WithPrefix` 自定义：`{prefix}cron_jobs`（任务定义，自增 `id` 主键 + `job_id` 唯一键 + `created_at`/`updated_at`）、`{prefix}cron_executions`（最近一次，`job_id` 主键）、`{prefix}cron_execution_history`（执行历史，按 `RANGE COLUMNS (created_at)` 以年月分区 `pYYYYMM` + `pmax`，无主键，`Since`/`Until` 查询可裁剪分区）。`OnExecuted` 在同一事务中双写最近一次与历史表；历史保留月数默认 3 个月，可通过 `mysqlstore.WithHistoryRetention` 配置，并定期调用 `MaintainPartitions` 完成自动滚动（零 `DELETE`）。
 - 失败语义：HTTP 非 2xx、任务函数 panic、shell 被禁用或超时都会记为 `success=false`；响应体 / 命令输出在读取时即有上限，记录里只保留截断预览。
 
 Admin API 的 `/agcron/api/status`、`/agcron/api/jobs`、`/agcron/api/jobs/{id}` 会在每个任务对象中附带 `last_execution` 字段（无记录时省略）。例如：
@@ -380,12 +380,25 @@ import (
 )
 
 db, _ := sql.Open("mysql", "user:pass@tcp(localhost:3306)/cron?parseTime=true")
-store := mysqlstore.New(db, mysqlstore.WithPrefix("ag_")) // 默认 ag_，可传自定义前缀
+store := mysqlstore.New(db,
+	mysqlstore.WithPrefix("ag_"),          // 默认 ag_，可传自定义前缀
+	mysqlstore.WithHistoryRetention(3),    // 历史保留月数，默认 3
+)
 store.Migrate(ctx) // 首次创建 ag_cron_jobs / ag_cron_executions / ag_cron_execution_history
 
 eng, _ := agcron.New(ctx, agcron.Config{
 	RedisAddr: "localhost:6379", // 领导者选举仍用 Redis
 	Store:     store,            // 任务与执行记录改用 MySQL
+	Funcs: executor.FuncRegistry{
+		"maintainHistoryPartitions": func(ctx context.Context, _ jobstore.JobDef) (string, error) {
+			return "", store.MaintainPartitions(ctx, time.Now())
+		},
+	},
+	Seed: []jobstore.JobDef{{
+		ID: "job-maintain-history", Name: "maintain-history-partitions",
+		Type: jobstore.JobTypeFunc, Schedule: "0 0 1 * *", // 每月 1 日 00:00
+		Enabled: true, Func: "maintainHistoryPartitions",
+	}},
 	// ... 其余同上
 })
 
@@ -393,7 +406,9 @@ eng, _ := agcron.New(ctx, agcron.Config{
 history, _ := store.ExecutionHistory(ctx, "job-http", jobstore.HistoryOptions{Limit: 20})
 ```
 
-> 注意：领导者选举始终依赖 Redis，自定义 `Store` 仅替换任务与执行记录的存储后端。`mysqlstore.Schema(prefix)` 可预览将要执行的建表 DDL（含表注释与按月分区定义）。
+> 注意：领导者选举始终依赖 Redis，自定义 `Store` 仅替换任务与执行记录的存储后端。`mysqlstore.Schema(prefix)` / `SchemaAt(prefix, now, retainMonths)` 可预览将要执行的建表 DDL（含表注释与按月分区定义）。
+>
+> 历史分区维护需由使用方自行注册（如上面的每月 `func` 任务），库不会隐式创建任务：`MaintainPartitions` 通过 `REORGANIZE PARTITION pmax` 预建未来月份并 `DROP PARTITION` 淘汰超期月份，因此 MySQL 账号需有 `ALTER` 权限；分区边界按数据库会话时区解释，需保证写入与维护时区一致。若已用旧版 `MONTH(created_at)` 建过表，`CREATE TABLE IF NOT EXISTS` 不会改变其分区方式，需手动重建历史表。
 
 ### 可选：下推分页（`jobstore.Pager`）
 

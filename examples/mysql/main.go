@@ -43,7 +43,10 @@ func main() {
 	}
 	defer db.Close()
 
-	store := mysqlstore.New(db, mysqlstore.WithPrefix(envOr("MYSQL_PREFIX", mysqlstore.DefaultPrefix)))
+	store := mysqlstore.New(db,
+		mysqlstore.WithPrefix(envOr("MYSQL_PREFIX", mysqlstore.DefaultPrefix)),
+		mysqlstore.WithHistoryRetention(3),
+	)
 	if err := store.Migrate(ctx); err != nil {
 		log.Fatalf("migrate mysql store failed: %v", err)
 	}
@@ -65,6 +68,9 @@ func main() {
 				log.Printf("[func sayHello] job %q executed", j.Name)
 				return "hello from mysql example", nil
 			},
+			"maintainHistoryPartitions": func(ctx context.Context, _ jobstore.JobDef) (string, error) {
+				return "", store.MaintainPartitions(ctx, time.Now())
+			},
 		},
 		Seed: []jobstore.JobDef{
 			{
@@ -75,6 +81,14 @@ func main() {
 				WithSeconds: true,
 				Enabled:     true,
 				Func:        "sayHello",
+			},
+			{
+				ID:       "job-maintain-history",
+				Name:     "maintain-history-partitions",
+				Type:     jobstore.JobTypeFunc,
+				Schedule: "0 0 1 * *", // 每月 1 日 00:00 滚动执行历史分区
+				Enabled:  true,
+				Func:     "maintainHistoryPartitions",
 			},
 		},
 	})

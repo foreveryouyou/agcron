@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	// Register the MySQL driver.
 	_ "github.com/go-sql-driver/mysql"
@@ -21,13 +23,21 @@ import (
 const (
 	// DefaultPrefix is prepended to every table name when no prefix is given.
 	DefaultPrefix = "ag_"
+	// DefaultHistoryRetention is the number of months of execution history kept
+	// by default. One extra future month is pre-created ahead of time.
+	DefaultHistoryRetention = 3
 	// jobSuffix, execSuffix and historySuffix are the fixed table suffixes.
 	jobSuffix     = "cron_jobs"
 	execSuffix    = "cron_executions"
 	historySuffix = "cron_execution_history"
+	// catchAllPartition is the MAXVALUE partition used for rolling maintenance.
+	catchAllPartition = "pmax"
 )
 
-var prefixIdent = regexp.MustCompile(`^[A-Za-z0-9_]*$`)
+var (
+	prefixIdent     = regexp.MustCompile(`^[A-Za-z0-9_]*$`)
+	monthPartSuffix = regexp.MustCompile(`^p([0-9]{6})$`)
+)
 
 // Option configures a Store.
 type Option func(*Store)
@@ -52,6 +62,20 @@ func WithPrefix(prefix string) Option {
 	}
 }
 
+// WithHistoryRetention sets how many months of execution history are kept,
+// including the current month. A value <= 0 falls back to
+// DefaultHistoryRetention. One additional future month is pre-created so a
+// slightly delayed maintenance run never lands rows in pmax. The Store must be
+// maintained periodically via MaintainPartitions to roll the window forward.
+func WithHistoryRetention(months int) Option {
+	return func(s *Store) {
+		if months <= 0 {
+			months = DefaultHistoryRetention
+		}
+		s.retention = months
+	}
+}
+
 // Store is a MySQL implementation of jobstore.Store. Job definitions live in
 // <prefix>cron_jobs, last-execution records in <prefix>cron_executions and
 // execution history in <prefix>cron_execution_history.
@@ -61,6 +85,7 @@ type Store struct {
 	jobsTable    string
 	execTable    string
 	historyTable string
+	retention    int
 	prefixErr    error
 }
 
@@ -72,7 +97,7 @@ type Store struct {
 //	store := mysqlstore.New(db)                                // ag_* tables
 //	store := mysqlstore.New(db, mysqlstore.WithPrefix("app_")) // app_* tables
 func New(db *sql.DB, opts ...Option) *Store {
-	s := &Store{db: db}
+	s := &Store{db: db, retention: DefaultHistoryRetention}
 	WithPrefix(DefaultPrefix)(s)
 	for _, opt := range opts {
 		if opt != nil {
@@ -103,15 +128,29 @@ var (
 // by MySQL and are not part of JobDef.
 const jobColumns = "job_id, name, type, schedule, with_seconds, enabled, singleton, func_name, func_param, http, shell"
 
-// Schema returns the CREATE TABLE statements for the given prefix. An empty
-// prefix falls back to DefaultPrefix. It returns an error for an invalid prefix
-// so callers can preview the exact DDL that Migrate will execute.
+// Schema returns the CREATE TABLE statements for the given prefix, using
+// DefaultHistoryRetention and the current time for the initial history
+// partitions. An empty prefix falls back to DefaultPrefix. It returns an error
+// for an invalid prefix so callers can preview the DDL that Migrate executes.
+// Use SchemaAt to preview DDL for a fixed reference time or retention window.
 func Schema(prefix string) (jobs, executions, history string, err error) {
+	return SchemaAt(prefix, time.Now(), DefaultHistoryRetention)
+}
+
+// SchemaAt returns the CREATE TABLE statements for the given prefix, reference
+// time and history retention (in months). The history table is partitioned by
+// RANGE COLUMNS (created_at), pre-creating retention months ending with the
+// current month plus one future month, followed by pmax. It must be maintained
+// via MaintainPartitions to roll the window forward.
+func SchemaAt(prefix string, now time.Time, retainMonths int) (jobs, executions, history string, err error) {
 	if prefix == "" {
 		prefix = DefaultPrefix
 	}
 	if !prefixIdent.MatchString(prefix) {
 		return "", "", "", fmt.Errorf("mysqlstore: invalid table prefix %q", prefix)
+	}
+	if retainMonths <= 0 {
+		retainMonths = DefaultHistoryRetention
 	}
 	jobsTbl := prefix + jobSuffix
 	execTbl := prefix + execSuffix
@@ -168,32 +207,61 @@ CREATE TABLE IF NOT EXISTS %s (
     created_at   DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     KEY idx_job_created (job_id, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='%s: execution history'
-PARTITION BY RANGE (MONTH(created_at)) (
-    PARTITION p01 VALUES LESS THAN (2),
-    PARTITION p02 VALUES LESS THAN (3),
-    PARTITION p03 VALUES LESS THAN (4),
-    PARTITION p04 VALUES LESS THAN (5),
-    PARTITION p05 VALUES LESS THAN (6),
-    PARTITION p06 VALUES LESS THAN (7),
-    PARTITION p07 VALUES LESS THAN (8),
-    PARTITION p08 VALUES LESS THAN (9),
-    PARTITION p09 VALUES LESS THAN (10),
-    PARTITION p10 VALUES LESS THAN (11),
-    PARTITION p11 VALUES LESS THAN (12),
-    PARTITION p12 VALUES LESS THAN (13),
-    PARTITION pmax VALUES LESS THAN MAXVALUE
+PARTITION BY RANGE COLUMNS (created_at) (
+%s
 );
-`, histTbl, histTbl)
+`, histTbl, histTbl, partitionDefinitions(targetPartitions(now, retainMonths)))
 	return jobs, executions, history, nil
 }
 
+// partitionSpec describes one monthly RANGE COLUMNS partition with an
+// exclusive upper bound on created_at.
+type partitionSpec struct {
+	name  string // pYYYYMM
+	upper string // YYYY-MM-DD HH:MM:SS.mmm (first day of the next month)
+}
+
+// targetPartitions returns the monthly partitions that should exist for a
+// retention window of retain months ending with now's month, plus one future
+// month as a buffer for delayed maintenance runs.
+func targetPartitions(now time.Time, retain int) []partitionSpec {
+	if retain <= 0 {
+		retain = DefaultHistoryRetention
+	}
+	y, m, _ := now.Date()
+	base := time.Date(y, m, 1, 0, 0, 0, 0, time.UTC)
+	first := base.AddDate(0, -(retain - 1), 0)
+	last := base.AddDate(0, 1, 0)
+	var out []partitionSpec
+	for cur := first; !cur.After(last); cur = cur.AddDate(0, 1, 0) {
+		out = append(out, partitionSpec{
+			name:  "p" + cur.Format("200601"),
+			upper: cur.AddDate(0, 1, 0).Format("2006-01-02 15:04:05.000"),
+		})
+	}
+	return out
+}
+
+func partitionDefinitions(specs []partitionSpec) string {
+	var b strings.Builder
+	for i, p := range specs {
+		if i > 0 {
+			b.WriteString(",\n")
+		}
+		fmt.Fprintf(&b, "    PARTITION %s VALUES LESS THAN ('%s')", p.name, p.upper)
+	}
+	b.WriteString(",\n    PARTITION " + catchAllPartition + " VALUES LESS THAN MAXVALUE")
+	return b.String()
+}
+
 // Migrate creates the job, last-execution and history tables if they do not
-// exist. Table names and columns are fixed by Schema for the configured prefix.
+// exist. Table names and columns are fixed by SchemaAt for the configured
+// prefix, reference time and history retention.
 func (s *Store) Migrate(ctx context.Context) error {
 	if s.prefixErr != nil {
 		return s.prefixErr
 	}
-	jobsDDL, execDDL, historyDDL, err := Schema(s.prefix)
+	jobsDDL, execDDL, historyDDL, err := SchemaAt(s.prefix, time.Now(), s.retention)
 	if err != nil {
 		return err
 	}
@@ -207,6 +275,91 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("mysqlstore: migrate execution history: %w", err)
 	}
 	return nil
+}
+
+// MaintainPartitions rolls the execution history partition window forward to
+// now: missing monthly partitions are created by splitting pmax, and monthly
+// partitions older than the configured retention window are dropped. It is
+// idempotent and never issues DELETE statements. Call it periodically (for
+// example as a monthly agcron job); the MySQL user needs ALTER privilege on
+// the history table, and the session time zone must match the one used when
+// rows were written.
+func (s *Store) MaintainPartitions(ctx context.Context, now time.Time) error {
+	if s.prefixErr != nil {
+		return s.prefixErr
+	}
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT PARTITION_NAME FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND PARTITION_NAME IS NOT NULL",
+		s.historyTable)
+	if err != nil {
+		return fmt.Errorf("mysqlstore: list partitions: %w", err)
+	}
+	var existing []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("mysqlstore: scan partition: %w", err)
+		}
+		existing = append(existing, name)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("mysqlstore: list partitions: %w", err)
+	}
+	_ = rows.Close()
+
+	add, drop, err := maintenancePlan(existing, now, s.retention)
+	if err != nil {
+		return err
+	}
+	for _, p := range add {
+		stmt := fmt.Sprintf(
+			"ALTER TABLE %s REORGANIZE PARTITION %s INTO (PARTITION %s VALUES LESS THAN ('%s'), PARTITION %s VALUES LESS THAN MAXVALUE)",
+			s.historyTable, catchAllPartition, p.name, p.upper, catchAllPartition)
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("mysqlstore: create partition %s: %w", p.name, err)
+		}
+	}
+	for _, name := range drop {
+		stmt := "ALTER TABLE " + s.historyTable + " DROP PARTITION " + name
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("mysqlstore: drop partition %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// maintenancePlan computes the monthly partitions to add and drop. Partitions
+// newer than the target window are kept so a clock rollback cannot lose data.
+func maintenancePlan(existing []string, now time.Time, retain int) (add []partitionSpec, drop []string, err error) {
+	seen := make(map[string]bool, len(existing))
+	hasCatchAll := false
+	for _, name := range existing {
+		seen[name] = true
+		if name == catchAllPartition {
+			hasCatchAll = true
+		}
+	}
+	if !hasCatchAll {
+		return nil, nil, fmt.Errorf("mysqlstore: %s partition missing; history table was not created by mysqlstore.Migrate", catchAllPartition)
+	}
+	targets := targetPartitions(now, retain)
+	oldestYM := targets[0].name[1:] // "YYYYMM"
+	for _, p := range targets {
+		if !seen[p.name] {
+			add = append(add, p)
+		}
+	}
+	for _, name := range existing {
+		m := monthPartSuffix.FindStringSubmatch(name)
+		if m == nil || m[1] >= oldestYM {
+			continue
+		}
+		drop = append(drop, name)
+	}
+	sort.Strings(drop)
+	return add, drop, nil
 }
 
 func (s *Store) List(ctx context.Context) (map[string]jobstore.JobDef, error) {
@@ -433,7 +586,8 @@ func (s *Store) LastExecution(ctx context.Context, jobID string) (jobstore.Execu
 }
 
 // ExecutionHistory returns a job's execution records, newest first. Since/Until
-// bound created_at so MySQL can prune the monthly partitions.
+// bound created_at, the RANGE COLUMNS partition key, so MySQL can prune the
+// monthly partitions to the requested time window.
 func (s *Store) ExecutionHistory(ctx context.Context, jobID string, opts jobstore.HistoryOptions) ([]jobstore.ExecutionRecord, error) {
 	if s.prefixErr != nil {
 		return nil, s.prefixErr

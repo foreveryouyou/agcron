@@ -2,9 +2,10 @@ package mysqlstore
 
 import (
 	"context"
-	"fmt"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/foreveryouyou/agcron/jobstore"
 )
@@ -68,25 +69,127 @@ func TestSchemaRejectsInvalidPrefix(t *testing.T) {
 	}
 }
 
-func TestSchemaHistoryPartitionedByMonth(t *testing.T) {
-	_, _, hist, err := Schema("")
+func TestSchemaHistoryPartitionedByColumns(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	_, _, hist, err := SchemaAt("ag_", now, 3)
 	if err != nil {
-		t.Fatalf("Schema: %v", err)
+		t.Fatalf("SchemaAt: %v", err)
 	}
-	if !strings.Contains(hist, "PARTITION BY RANGE (MONTH(created_at))") {
-		t.Fatal("history DDL missing monthly range partitioning")
+	if !strings.Contains(hist, "PARTITION BY RANGE COLUMNS (created_at)") {
+		t.Fatal("history DDL missing RANGE COLUMNS partitioning")
 	}
-	for i := 1; i <= 12; i++ {
-		p := fmt.Sprintf("PARTITION p%02d VALUES LESS THAN", i)
-		if !strings.Contains(hist, p) {
-			t.Fatalf("history DDL missing %s", p)
+	if strings.Contains(hist, "MONTH(created_at)") {
+		t.Fatal("history DDL still uses MONTH() partitioning")
+	}
+	for _, want := range []string{
+		"PARTITION p202610 VALUES LESS THAN ('2026-11-01 00:00:00.000')",
+		"PARTITION p202611 VALUES LESS THAN ('2026-12-01 00:00:00.000')",
+		"PARTITION p202612 VALUES LESS THAN ('2027-01-01 00:00:00.000')",
+		"PARTITION p202701 VALUES LESS THAN ('2027-02-01 00:00:00.000')",
+		"PARTITION pmax VALUES LESS THAN MAXVALUE",
+	} {
+		if !strings.Contains(hist, want) {
+			t.Fatalf("history DDL missing %q", want)
 		}
-	}
-	if !strings.Contains(hist, "PARTITION pmax VALUES LESS THAN MAXVALUE") {
-		t.Fatal("history DDL missing pmax catch-all partition")
 	}
 	if strings.Contains(hist, "PRIMARY KEY") {
 		t.Fatal("history table must not define a primary key")
+	}
+}
+
+func TestTargetPartitions(t *testing.T) {
+	cases := []struct {
+		name   string
+		now    time.Time
+		retain int
+		want   []string
+	}{
+		{
+			name:   "cross year",
+			now:    time.Date(2027, 1, 5, 0, 0, 0, 0, time.UTC),
+			retain: 3,
+			want:   []string{"p202611", "p202612", "p202701", "p202702"},
+		},
+		{
+			name:   "single month plus future buffer",
+			now:    time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC),
+			retain: 1,
+			want:   []string{"p202612", "p202701"},
+		},
+		{
+			name:   "non-positive falls back to default",
+			now:    time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC),
+			retain: 0,
+			want:   []string{"p202610", "p202611", "p202612", "p202701"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			for _, p := range targetPartitions(tc.now, tc.retain) {
+				got = append(got, p.name)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("targetPartitions = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMaintenancePlan(t *testing.T) {
+	dec := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	jan := time.Date(2027, 1, 5, 0, 0, 0, 0, time.UTC)
+	initial := []string{"p202610", "p202611", "p202612", "p202701", "pmax"}
+
+	add, drop, err := maintenancePlan([]string{"pmax"}, dec, 3)
+	if err != nil {
+		t.Fatalf("empty table: %v", err)
+	}
+	if len(add) != 4 || len(drop) != 0 {
+		t.Fatalf("empty table: add=%v drop=%v", add, drop)
+	}
+
+	add, drop, err = maintenancePlan(initial, dec, 3)
+	if err != nil || len(add) != 0 || len(drop) != 0 {
+		t.Fatalf("idempotent: add=%v drop=%v err=%v", add, drop, err)
+	}
+
+	advanced := append([]string{}, initial...)
+	add, drop, err = maintenancePlan(advanced, jan, 3)
+	if err != nil {
+		t.Fatalf("roll forward: %v", err)
+	}
+	if len(add) != 1 || add[0].name != "p202702" {
+		t.Fatalf("roll forward add = %v, want [p202702]", add)
+	}
+	if !reflect.DeepEqual(drop, []string{"p202610"}) {
+		t.Fatalf("roll forward drop = %v, want [p202610]", drop)
+	}
+
+	if _, _, err := maintenancePlan([]string{"p202612"}, dec, 3); err == nil {
+		t.Fatal("missing pmax must be rejected")
+	}
+
+	// A future partition (e.g. from a clock rollback) is preserved.
+	withFuture := append(append([]string{}, initial...), "p202702")
+	_, drop, err = maintenancePlan(withFuture, dec, 3)
+	if err != nil || len(drop) != 0 {
+		t.Fatalf("future partition should be kept: drop=%v err=%v", drop, err)
+	}
+}
+
+func TestWithHistoryRetention(t *testing.T) {
+	if got := New(nil).retention; got != DefaultHistoryRetention {
+		t.Fatalf("default retention = %d, want %d", got, DefaultHistoryRetention)
+	}
+	if got := New(nil, WithHistoryRetention(6)).retention; got != 6 {
+		t.Fatalf("retention = %d, want 6", got)
+	}
+	if got := New(nil, WithHistoryRetention(0)).retention; got != DefaultHistoryRetention {
+		t.Fatalf("zero retention = %d, want default", got)
+	}
+	if err := New(nil, WithPrefix("bad;DROP TABLE x;")).MaintainPartitions(context.Background(), time.Now()); err == nil {
+		t.Fatal("invalid prefix must fail before any SQL runs")
 	}
 }
 
