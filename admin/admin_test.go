@@ -117,6 +117,19 @@ func TestRunNowRejectsFollower(t *testing.T) {
 	}
 }
 
+func TestInvalidPagingParamsRejected(t *testing.T) {
+	api, _, _ := newAPI(t)
+	mux := api.Mux()
+	for _, q := range []string{"limit=-1", "offset=-2", "limit=abc"} {
+		if w := request(mux, http.MethodGet, "/agcron/api/jobs?"+q, "", nil); w.Code != 400 {
+			t.Fatalf("%s -> %d, want 400", q, w.Code)
+		}
+	}
+	if w := request(mux, http.MethodGet, "/agcron/api/jobs?limit=1", "", nil); w.Code != 200 {
+		t.Fatalf("valid limit -> %d, want 200", w.Code)
+	}
+}
+
 func TestStatusReportsStoreFailure(t *testing.T) {
 	api, _, rdb := newAPI(t)
 	_ = rdb.Close() // force the store read to fail

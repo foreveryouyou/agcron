@@ -21,14 +21,15 @@ const MaxPageSize = 500
 // 应当把过滤、排序、分页尽量下推到后端，而不是先取全量再在内存里切。
 type ListOptions struct {
 	Offset int    // 跳过的条数，<0 视为 0
-	Limit  int    // 返回的最大条数，<=0 表示不限；超过 MaxPageSize 会被截断
+	Limit  int    // 返回的最大条数，<=0 表示不限（负数归零）；超过 MaxPageSize 会被截断
 	Query  string // 关键字，大小写不敏感地匹配任务 ID 或名称；空表示不过滤
 	SortBy string // SortByName（默认）或 SortByID
 	Desc   bool   // true 表示降序
 }
 
 // Normalize 返回规范化后的选项：SortBy 为空或非法时回退 SortByName，
-// Offset 负数归零，Limit 超过 MaxPageSize 时截断。
+// Offset 负数归零，Limit 负数归零（否则会被当成 make 的 cap 而 panic），
+// Limit 超过 MaxPageSize 时截断。
 // 自定义 Pager 实现建议先调用它，以保证与内存兜底实现的行为一致。
 func (o ListOptions) Normalize() ListOptions {
 	if o.SortBy != SortByID {
@@ -36,6 +37,9 @@ func (o ListOptions) Normalize() ListOptions {
 	}
 	if o.Offset < 0 {
 		o.Offset = 0
+	}
+	if o.Limit < 0 {
+		o.Limit = 0
 	}
 	if o.Limit > MaxPageSize {
 		o.Limit = MaxPageSize

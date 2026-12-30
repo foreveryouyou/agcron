@@ -25,15 +25,15 @@ import (
 // watch leadership. Changes are written to the shared store; the reconciler
 // on every instance picks them up, so a single write converges the cluster.
 type API struct {
-	store   jobstore.Store
-	instID  string
-	elector *elector.RedisElector
-	sched   *scheduler.Scheduler
-	log     logx.Logger
-	prefix  string          // URL prefix of the admin UI/API, e.g. "/agcron"
-	funcs   func() []string // returns registered func names; optional, nil means "unknown"
-	token      string // optional shared secret guarding the whole admin surface
-	allowShell bool   // whether the API may create/update shell jobs
+	store      jobstore.Store
+	instID     string
+	elector    *elector.RedisElector
+	sched      *scheduler.Scheduler
+	log        logx.Logger
+	prefix     string          // URL prefix of the admin UI/API, e.g. "/agcron"
+	funcs      func() []string // returns registered func names; optional, nil means "unknown"
+	token      string          // optional shared secret guarding the whole admin surface
+	allowShell bool            // whether the API may create/update shell jobs
 }
 
 // jobView enriches a JobDef with its most recent execution result.
@@ -217,6 +217,10 @@ func (a *API) funcsHandler(w http.ResponseWriter, r *http.Request) {
 func (a *API) jobs(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		if err := validatePaging(r); err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
 		// jobstore.AsPager picks the store's own paging implementation when it
 		// has one (e.g. mysqlstore pushes LIMIT/OFFSET into SQL) and otherwise
 		// falls back to listing everything in memory. The admin layer stays
@@ -380,6 +384,27 @@ func (a *API) setEnabled(w http.ResponseWriter, r *http.Request, id string, enab
 //	q       keyword matched case-insensitively against job id and name.
 //	sort    "name" (default) or "id".
 //	order   "asc" (default) or "desc".
+//
+// validatePaging rejects malformed or negative paging parameters instead of
+// silently treating them as "no limit" / offset 0.
+func validatePaging(r *http.Request) error {
+	q := r.URL.Query()
+	for _, key := range []string{"limit", "offset"} {
+		raw := strings.TrimSpace(q.Get(key))
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return fmt.Errorf("invalid %s: %q", key, raw)
+		}
+		if n < 0 {
+			return fmt.Errorf("%s must be >= 0", key)
+		}
+	}
+	return nil
+}
+
 func listOptions(r *http.Request) jobstore.ListOptions {
 	q := r.URL.Query()
 	opts := jobstore.ListOptions{
