@@ -140,7 +140,9 @@ func New(ctx context.Context, cfg Config) (eng *Engine, err error) {
 
 	store := cfg.Store
 	if store == nil {
-		store = jobstore.NewWithPrefix(rdb, prefix) // default: Redis-backed store, namespaced by KeyPrefix
+		rs := jobstore.NewWithPrefix(rdb, prefix) // default: Redis-backed store, namespaced by KeyPrefix
+		rs.SetLogger(lg)
+		store = rs
 	}
 	exec := executor.New(store, cfg.InstanceID, cfg.Funcs, lg)
 	exec.SetAllowShell(cfg.AllowShell)

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/foreveryouyou/agcron/logx"
 )
 
 // ErrNotFound is returned by implementations when a requested key does not
@@ -103,6 +105,7 @@ type JobDef struct {
 type RedisStore struct {
 	client *redis.Client
 	prefix string // Redis key prefix to avoid collisions across systems
+	log    logx.Logger
 }
 
 // New constructs a RedisStore backed by the given Redis client. The default
@@ -118,8 +121,11 @@ func NewWithPrefix(client *redis.Client, prefix string) *RedisStore {
 	if prefix == "" {
 		prefix = "cron"
 	}
-	return &RedisStore{client: client, prefix: prefix}
+	return &RedisStore{client: client, prefix: prefix, log: logx.Default()}
 }
+
+// SetLogger replaces the logger used to report corrupt stored data.
+func (s *RedisStore) SetLogger(lg logx.Logger) { s.log = logx.With(lg) }
 
 // jobsKey returns the hash key for job definitions under this store's prefix.
 func (s *RedisStore) jobsKey() string { return s.prefix + ":jobs" }
@@ -139,6 +145,9 @@ func (s *RedisStore) List(ctx context.Context) (map[string]JobDef, error) {
 	for id, raw := range res {
 		var d JobDef
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
+			// Skipping one bad entry keeps the cluster alive, but it must not be
+			// silent: the reconciler will remove the local schedule for it.
+			s.log.Warnf("[jobstore] skip corrupt job %q: %v", id, err)
 			continue
 		}
 		out[id] = d
