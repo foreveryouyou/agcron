@@ -54,6 +54,7 @@ type Config struct {
 	Seed        []jobstore.JobDef     // seeded only when the store is empty
 	AdminAddr   string                // if non-empty, serves the admin HTTP API here
 	AdminPrefix string                // URL prefix of the admin UI/API; empty means "/agcron", "/" mounts at the server root
+	AdminToken  string                // optional shared secret for the admin API/UI; empty keeps it unauthenticated
 	Logger      logx.Logger           // optional custom logger; nil uses logx.Default
 }
 
@@ -129,6 +130,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 	api := admin.NewWithPrefix(store, cfg.InstanceID, e, sched, cfg.AdminPrefix, lg)
 	api.SetFuncNames(exec.FuncNames)
+	api.SetToken(cfg.AdminToken)
 
 	eng := &Engine{
 		cfg:     cfg,

@@ -6,6 +6,7 @@ package admin
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -29,6 +30,7 @@ type API struct {
 	log     logx.Logger
 	prefix  string          // URL prefix of the admin UI/API, e.g. "/agcron"
 	funcs   func() []string // returns registered func names; optional, nil means "unknown"
+	token   string          // optional shared secret guarding the whole admin surface
 }
 
 // jobView enriches a JobDef with its most recent execution result.
@@ -90,6 +92,32 @@ func (a *API) Prefix() string { return a.prefix }
 // so GET /api/funcs can offer them to the UI when creating func-type jobs.
 func (a *API) SetFuncNames(fn func() []string) { a.funcs = fn }
 
+// SetToken guards the whole admin surface with a shared secret. An empty token
+// keeps the historical unauthenticated behaviour; callers exposing the admin
+// port outside a trusted network should always set one.
+func (a *API) SetToken(token string) { a.token = token }
+
+// requireToken accepts the secret in X-Admin-Token, in an Authorization:
+// Bearer header, or in a ?token= query parameter (the latter exists only so a
+// browser can open the built-in UI; it may end up in access logs).
+func (a *API) requireToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := r.Header.Get("X-Admin-Token")
+		if got == "" {
+			got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		}
+		if got == "" {
+			got = r.URL.Query().Get("token")
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(a.token)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (a *API) Mux() http.Handler {
 	p := a.prefix
 	mux := http.NewServeMux()
@@ -109,6 +137,9 @@ func (a *API) Mux() http.Handler {
 		// 使 "/agcron/" 被还原成 "/agcron" 后再次命中 301,造成无限重定向
 		// (ERR_TOO_MANY_REDIRECTS)。模板渲染不依赖请求路径,直接复用 ui 即可。
 		mux.HandleFunc(p, ui.ServeHTTP)
+	}
+	if a.token != "" {
+		return a.requireToken(mux)
 	}
 	return mux
 }
