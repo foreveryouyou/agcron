@@ -45,7 +45,12 @@ type jobView struct {
 // withExec augments a JobDef view with its last execution record (if any).
 func (a *API) withExec(ctx context.Context, d jobstore.JobDef) jobView {
 	v := jobView{JobDef: d}
-	if rec, ok, err := a.store.LastExecution(ctx, d.ID); err == nil && ok {
+	rec, ok, err := a.store.LastExecution(ctx, d.ID)
+	if err != nil {
+		a.log.Warnf("[admin] last execution of %s error: %v", d.ID, err)
+		return v
+	}
+	if ok {
 		v.LastExecution = &rec
 	}
 	return v
@@ -172,7 +177,12 @@ func (a *API) status(w http.ResponseWriter, r *http.Request) {
 		"is_leader":   a.elector.IsLeaderNow(),
 	}
 	if r.URL.Query().Get("with_jobs") != "0" {
-		defs, _ := a.store.List(r.Context())
+		defs, err := a.store.List(r.Context())
+		if err != nil {
+			a.log.Errorf("[admin] status list error: %v", err)
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
 		jobs := make(map[string]jobView, len(defs))
 		for id, d := range defs {
 			jobs[id] = a.withExec(r.Context(), d)
