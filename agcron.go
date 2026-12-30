@@ -83,6 +83,7 @@ type Engine struct {
 	log     logx.Logger
 	adminSrv atomic.Pointer[http.Server] // set when Start serves the admin API itself
 
+	mu         sync.Mutex // guards signalStop against a concurrent Stop
 	stopOnce   sync.Once
 	signalStop context.CancelFunc
 	done       chan struct{} // closed once Stop completes; see Done
@@ -211,7 +212,9 @@ func (e *Engine) watchStopSignals(ctx context.Context, signals []os.Signal) {
 		signals = DefaultStopSignals
 	}
 	sigCtx, stop := signal.NotifyContext(context.Background(), signals...)
+	e.mu.Lock()
 	e.signalStop = stop
+	e.mu.Unlock()
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -226,8 +229,11 @@ func (e *Engine) watchStopSignals(ctx context.Context, signals []os.Signal) {
 func (e *Engine) Stop() {
 	e.stopOnce.Do(func() {
 		e.log.Infof("[%s] stopping engine", e.cfg.InstanceID)
-		if e.signalStop != nil {
-			e.signalStop()
+		e.mu.Lock()
+		stop := e.signalStop
+		e.mu.Unlock()
+		if stop != nil {
+			stop()
 		}
 		if srv := e.adminSrv.Load(); srv != nil {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
