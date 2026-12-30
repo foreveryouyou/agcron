@@ -93,21 +93,9 @@ CREATE TABLE IF NOT EXISTS cron_executions (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 `
 
-// addColumns lists columns introduced after the first release. Migrate adds
-// them to pre-existing tables so older deployments keep working.
-var addColumns = []struct {
-	name string
-	ddl  string
-}{
-	{"singleton", "singleton TINYINT(1) NOT NULL DEFAULT 0"},
-	{"func_param", "func_param JSON NULL"},
-	{"shell", "shell JSON NULL"},
-}
-
 var tableIdent = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
-// Migrate creates the job table (and the executions table) if they do not
-// exist, then adds any column missing from an older deployment's job table.
+// Migrate creates the job table and the executions table if they do not exist.
 func (s *Store) Migrate(ctx context.Context) error {
 	if !tableIdent.MatchString(s.table) {
 		return fmt.Errorf("mysqlstore: invalid table name %q", s.table)
@@ -120,20 +108,6 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 	if _, err := s.db.ExecContext(ctx, execDDL); err != nil {
 		return fmt.Errorf("mysqlstore: migrate executions: %w", err)
-	}
-	for _, col := range addColumns {
-		var n int
-		err := s.db.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
-			s.table, col.name).Scan(&n)
-		if err != nil {
-			return fmt.Errorf("mysqlstore: inspect column %s: %w", col.name, err)
-		}
-		if n == 0 {
-			if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+s.table+" ADD COLUMN "+col.ddl); err != nil {
-				return fmt.Errorf("mysqlstore: add column %s: %w", col.name, err)
-			}
-		}
 	}
 	return nil
 }

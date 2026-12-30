@@ -378,7 +378,7 @@ import (
 
 db, _ := sql.Open("mysql", "user:pass@tcp(localhost:3306)/cron?parseTime=true")
 store := mysqlstore.New(db, "cron_jobs")
-store.Migrate(ctx) // 首次创建表；旧表缺少 singleton/func_param/shell 列时自动补齐
+store.Migrate(ctx) // 首次创建表
 
 eng, _ := agcron.New(ctx, agcron.Config{
 	RedisAddr: "localhost:6379", // 领导者选举仍用 Redis
