@@ -59,6 +59,7 @@ type Config struct {
 	AdminToken  string                // optional shared secret for the admin API/UI; empty keeps it unauthenticated
 	AllowShell  bool                  // opt-in for shell jobs; false by default (they execute commands on the leader)
 	HTTPTimeout time.Duration         // timeout for http jobs; <=0 means 10s
+	JobTimeout  time.Duration         // deadline for the ctx passed to a job; <=0 means unlimited
 	Logger      logx.Logger           // optional custom logger; nil uses logx.Default
 }
 
@@ -72,14 +73,14 @@ var DefaultStopSignals = []os.Signal{
 
 // Engine ties together the store, executor, elector and scheduler.
 type Engine struct {
-	cfg      Config
-	rdb      *redis.Client
-	store    jobstore.Store
-	exec     *executor.Executor
-	elector  *elector.RedisElector
-	sched    *scheduler.Scheduler
-	admin    *admin.API
-	log      logx.Logger
+	cfg     Config
+	rdb     *redis.Client
+	store   jobstore.Store
+	exec    *executor.Executor
+	elector *elector.RedisElector
+	sched   *scheduler.Scheduler
+	admin   *admin.API
+	log     logx.Logger
 	adminSrv atomic.Pointer[http.Server] // set when Start serves the admin API itself
 
 	stopOnce   sync.Once
@@ -135,6 +136,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create scheduler failed: %w", err)
 	}
+	sched.SetJobTimeout(cfg.JobTimeout)
 	api := admin.NewWithPrefix(store, cfg.InstanceID, e, sched, cfg.AdminPrefix, lg)
 	api.SetFuncNames(exec.FuncNames)
 	api.SetToken(cfg.AdminToken)

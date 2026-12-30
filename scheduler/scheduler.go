@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
@@ -23,6 +24,10 @@ import (
 // Manual runs bypass gocron entirely, so they need their own concurrency gate.
 // Without one, repeated POST /run requests spawn unbounded goroutines.
 const maxManualRuns = 8
+
+// reconcileTimeout bounds a store read so a hanging custom Store cannot block
+// the reconciler goroutine forever, nor the graceful shutdown waiting on it.
+const reconcileTimeout = 5 * time.Second
 
 var (
 	ErrJobNotFound = errors.New("job not found")
@@ -52,7 +57,14 @@ type Scheduler struct {
 	stopCh chan struct{}
 	wg     sync.WaitGroup
 	runs   chan struct{} // bounds concurrent manual runs
+
+	jobTimeout atomic.Int64 // nanoseconds; <=0 means no deadline for job funcs
 }
+
+// SetJobTimeout bounds the context passed to a job (and to its outbound HTTP /
+// shell work). Values <= 0 keep the historical unlimited behaviour. Safe to
+// call while the scheduler is running.
+func (s *Scheduler) SetJobTimeout(d time.Duration) { s.jobTimeout.Store(int64(d)) }
 
 // New constructs a Scheduler. interval controls how often the reconciler polls
 // the store; pass <=0 for the 5s default. log is optional; a nil value uses the
@@ -114,7 +126,8 @@ func (s *Scheduler) reconcileLoop() {
 }
 
 func (s *Scheduler) reconcile() {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), reconcileTimeout)
+	defer cancel()
 	defs, err := s.store.List(ctx)
 	if err != nil {
 		s.log.Errorf("[reconcile] list error: %v", err)
@@ -163,6 +176,11 @@ func ValidateSchedule(schedule string, withSeconds bool) error {
 func (s *Scheduler) add(id string, d jobstore.JobDef) {
 	task := gocron.NewTask(func() {
 		ctx := context.Background()
+		if d := time.Duration(s.jobTimeout.Load()); d > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, d)
+			defer cancel()
+		}
 		// gocron checks the elector when it dispatches the job; check the lease
 		// once more at execution time to close the gap for queued/singleton jobs.
 		if err := s.elect.IsLeader(ctx); err != nil {

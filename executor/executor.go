@@ -205,7 +205,12 @@ func (e *Executor) finish(rec jobstore.ExecutionRecord, d jobstore.JobDef, succe
 	if runErr != nil {
 		rec.Error = runErr.Error()
 	}
-	if err := e.store.OnExecuted(context.Background(), rec); err != nil {
+	// Recording must never hold the job goroutine hostage to a slow store.
+	// Use a detached context with its own deadline: by now the caller's ctx may
+	// already be cancelled (timeout, shutdown), but the result still matters.
+	recCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := e.store.OnExecuted(recCtx, rec); err != nil {
 		e.log.Errorf("[exec %s] record execution of %s error: %v", e.instID, rec.JobID, err)
 	}
 }
