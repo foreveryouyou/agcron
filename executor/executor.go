@@ -49,6 +49,9 @@ type Executor struct {
 // New constructs an Executor bound to a job store and a set of registered funcs.
 // log is optional; a nil value uses the logx.Default logger.
 func New(store jobstore.Store, instID string, funcs FuncRegistry, log logx.Logger) *Executor {
+	if funcs == nil {
+		funcs = make(FuncRegistry) // RegisterFunc must never write to a nil map
+	}
 	e := &Executor{
 		store:  store,
 		funcs:  funcs,
@@ -80,6 +83,9 @@ func (e *Executor) SetAllowShell(v bool) { e.allowShell.Store(v) }
 func (e *Executor) RegisterFunc(name string, fn JobFunc) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.funcs == nil {
+		e.funcs = make(FuncRegistry)
+	}
 	e.funcs[name] = fn
 }
 
