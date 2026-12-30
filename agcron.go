@@ -55,6 +55,7 @@ type Config struct {
 	AdminAddr   string                // if non-empty, serves the admin HTTP API here
 	AdminPrefix string                // URL prefix of the admin UI/API; empty means "/agcron", "/" mounts at the server root
 	AdminToken  string                // optional shared secret for the admin API/UI; empty keeps it unauthenticated
+	AllowShell  bool                  // opt-in for shell jobs; false by default (they execute commands on the leader)
 	Logger      logx.Logger           // optional custom logger; nil uses logx.Default
 }
 
@@ -123,6 +124,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		store = jobstore.NewWithPrefix(rdb, prefix) // default: Redis-backed store, namespaced by KeyPrefix
 	}
 	exec := executor.New(store, cfg.InstanceID, cfg.Funcs, lg)
+	exec.SetAllowShell(cfg.AllowShell)
 	e := elector.New(rdb, cfg.ElectorKey, cfg.InstanceID, cfg.ElectorTTL, lg)
 	sched, err := scheduler.New(store, exec, e, cfg.Reconcile, lg)
 	if err != nil {
@@ -131,6 +133,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	api := admin.NewWithPrefix(store, cfg.InstanceID, e, sched, cfg.AdminPrefix, lg)
 	api.SetFuncNames(exec.FuncNames)
 	api.SetToken(cfg.AdminToken)
+	api.SetAllowShell(cfg.AllowShell)
 
 	eng := &Engine{
 		cfg:     cfg,

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/foreveryouyou/agcron/jobstore"
@@ -33,8 +34,9 @@ type Executor struct {
 	funcs  FuncRegistry
 	mu     sync.RWMutex // guards funcs against concurrent registration
 	instID string
-	client *http.Client
-	log    logx.Logger
+	client     *http.Client
+	log        logx.Logger
+	allowShell atomic.Bool // shell jobs are opt-in: they run commands on the leader
 }
 
 // New constructs an Executor bound to a job store and a set of registered funcs.
@@ -48,6 +50,11 @@ func New(store jobstore.Store, instID string, funcs FuncRegistry, log logx.Logge
 		log:    logx.With(log),
 	}
 }
+
+// SetAllowShell enables or disables shell jobs. They are disabled by default
+// because the admin API can create jobs that execute arbitrary commands on the
+// leader; enable only when the admin surface is fully trusted.
+func (e *Executor) SetAllowShell(v bool) { e.allowShell.Store(v) }
 
 // RegisterFunc registers (or replaces) a Go function task by name. It is safe
 // to call at any time, including at runtime: the registry is guarded by a
@@ -140,6 +147,11 @@ func (e *Executor) run(ctx context.Context, jobID string, force bool) {
 		}
 		e.finish(rec, d, true, nil, status, body)
 	case jobstore.JobTypeShell:
+		if !e.allowShell.Load() {
+			e.log.Warnf("[exec %s] shell jobs are disabled (set AllowShell to enable)", e.instID)
+			e.finish(rec, d, false, fmt.Errorf("shell jobs are disabled"), 0, "")
+			return
+		}
 		res, err := e.doShell(ctx, d)
 		if err != nil {
 			e.finish(rec, d, false, err, 0, res)

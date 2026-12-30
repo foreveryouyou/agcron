@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -31,7 +32,8 @@ type API struct {
 	log     logx.Logger
 	prefix  string          // URL prefix of the admin UI/API, e.g. "/agcron"
 	funcs   func() []string // returns registered func names; optional, nil means "unknown"
-	token   string          // optional shared secret guarding the whole admin surface
+	token      string // optional shared secret guarding the whole admin surface
+	allowShell bool   // whether the API may create/update shell jobs
 }
 
 // jobView enriches a JobDef with its most recent execution result.
@@ -97,6 +99,19 @@ func (a *API) SetFuncNames(fn func() []string) { a.funcs = fn }
 // keeps the historical unauthenticated behaviour; callers exposing the admin
 // port outside a trusted network should always set one.
 func (a *API) SetToken(token string) { a.token = token }
+
+// SetAllowShell controls whether the admin API may create or update shell jobs.
+func (a *API) SetAllowShell(v bool) { a.allowShell = v }
+
+// checkShell rejects shell jobs unless they were explicitly enabled. The
+// executor enforces the same rule, so writing directly to the store cannot
+// bypass it.
+func (a *API) checkShell(d jobstore.JobDef) error {
+	if d.Type == jobstore.JobTypeShell && !a.allowShell {
+		return fmt.Errorf("shell jobs are disabled; set Config.AllowShell to enable")
+	}
+	return nil
+}
 
 // requireToken accepts the secret in X-Admin-Token, in an Authorization:
 // Bearer header, or in a ?token= query parameter (the latter exists only so a
@@ -217,6 +232,10 @@ func (a *API) jobs(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]string{"error": "id required"})
 			return
 		}
+		if err := a.checkShell(d); err != nil {
+			writeJSON(w, 403, map[string]string{"error": err.Error()})
+			return
+		}
 		if err := scheduler.ValidateSchedule(d.Schedule, d.WithSeconds); err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
@@ -286,6 +305,10 @@ func (a *API) jobByID(w http.ResponseWriter, r *http.Request) {
 		}
 		if d.ID != jobID {
 			writeJSON(w, 400, map[string]string{"error": "id mismatch: path id and body id differ"})
+			return
+		}
+		if err := a.checkShell(d); err != nil {
+			writeJSON(w, 403, map[string]string{"error": err.Error()})
 			return
 		}
 		if err := scheduler.ValidateSchedule(d.Schedule, d.WithSeconds); err != nil {
