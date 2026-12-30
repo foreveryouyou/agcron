@@ -29,12 +29,19 @@ type JobFunc func(ctx context.Context, j jobstore.JobDef) (res string, err error
 // FuncRegistry maps a func name (stored on the job) to its implementation.
 type FuncRegistry map[string]JobFunc
 
+const (
+	defaultHTTPTimeout = 10 * time.Second
+	// maxHTTPBody caps how much of a response we buffer. Only a truncated
+	// preview is persisted anyway, so reading an unbounded body is pure risk.
+	maxHTTPBody = 64 << 10
+)
+
 type Executor struct {
-	store  jobstore.Store
-	funcs  FuncRegistry
-	mu     sync.RWMutex // guards funcs against concurrent registration
-	instID string
-	client     *http.Client
+	store      jobstore.Store
+	funcs      FuncRegistry
+	mu         sync.RWMutex // guards funcs against concurrent registration
+	instID     string
+	client     atomic.Pointer[http.Client]
 	log        logx.Logger
 	allowShell atomic.Bool // shell jobs are opt-in: they run commands on the leader
 }
@@ -42,13 +49,23 @@ type Executor struct {
 // New constructs an Executor bound to a job store and a set of registered funcs.
 // log is optional; a nil value uses the logx.Default logger.
 func New(store jobstore.Store, instID string, funcs FuncRegistry, log logx.Logger) *Executor {
-	return &Executor{
+	e := &Executor{
 		store:  store,
 		funcs:  funcs,
 		instID: instID,
-		client: &http.Client{Timeout: 10 * time.Second},
 		log:    logx.With(log),
 	}
+	e.client.Store(&http.Client{Timeout: defaultHTTPTimeout})
+	return e
+}
+
+// SetHTTPTimeout changes the outbound HTTP client timeout. Values <= 0 restore
+// the 10s default. Safe to call while jobs are running.
+func (e *Executor) SetHTTPTimeout(d time.Duration) {
+	if d <= 0 {
+		d = defaultHTTPTimeout
+	}
+	e.client.Store(&http.Client{Timeout: d})
 }
 
 // SetAllowShell enables or disables shell jobs. They are disabled by default
@@ -200,15 +217,24 @@ func (e *Executor) doHTTP(ctx context.Context, d jobstore.JobDef) (status int, b
 	for k, v := range d.HTTP.Headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := e.client.Do(req)
+	resp, err := e.client.Load().Do(req)
 	if err != nil {
 		e.log.Errorf("[exec %s] http do error: %v", e.instID, err)
 		return 0, "", err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBody+1))
+	if err != nil {
+		return resp.StatusCode, "", fmt.Errorf("read http response: %w", err)
+	}
 	body = string(b)
+	if len(b) > maxHTTPBody {
+		body = body[:maxHTTPBody] + "..."
+	}
 	e.log.Debugf("[exec %s] http %s -> %d %s", e.instID, d.HTTP.URL, resp.StatusCode, truncate(body))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, body, fmt.Errorf("http status %d", resp.StatusCode)
+	}
 	return resp.StatusCode, body, nil
 }
 

@@ -58,6 +58,7 @@ type Config struct {
 	AdminPrefix string                // URL prefix of the admin UI/API; empty means "/agcron", "/" mounts at the server root
 	AdminToken  string                // optional shared secret for the admin API/UI; empty keeps it unauthenticated
 	AllowShell  bool                  // opt-in for shell jobs; false by default (they execute commands on the leader)
+	HTTPTimeout time.Duration         // timeout for http jobs; <=0 means 10s
 	Logger      logx.Logger           // optional custom logger; nil uses logx.Default
 }
 
@@ -71,14 +72,14 @@ var DefaultStopSignals = []os.Signal{
 
 // Engine ties together the store, executor, elector and scheduler.
 type Engine struct {
-	cfg     Config
-	rdb     *redis.Client
-	store   jobstore.Store
-	exec    *executor.Executor
-	elector *elector.RedisElector
-	sched   *scheduler.Scheduler
-	admin   *admin.API
-	log     logx.Logger
+	cfg      Config
+	rdb      *redis.Client
+	store    jobstore.Store
+	exec     *executor.Executor
+	elector  *elector.RedisElector
+	sched    *scheduler.Scheduler
+	admin    *admin.API
+	log      logx.Logger
 	adminSrv atomic.Pointer[http.Server] // set when Start serves the admin API itself
 
 	stopOnce   sync.Once
@@ -128,6 +129,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 	exec := executor.New(store, cfg.InstanceID, cfg.Funcs, lg)
 	exec.SetAllowShell(cfg.AllowShell)
+	exec.SetHTTPTimeout(cfg.HTTPTimeout)
 	e := elector.New(rdb, cfg.ElectorKey, cfg.InstanceID, cfg.ElectorTTL, lg)
 	sched, err := scheduler.New(store, exec, e, cfg.Reconcile, lg)
 	if err != nil {
