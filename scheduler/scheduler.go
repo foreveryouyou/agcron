@@ -30,6 +30,7 @@ type Scheduler struct {
 	gocron   gocron.Scheduler
 	store    jobstore.Store
 	exec     *executor.Executor
+	elect    *elector.RedisElector
 	interval time.Duration
 	log      logx.Logger
 
@@ -55,6 +56,7 @@ func New(store jobstore.Store, exec *executor.Executor, e *elector.RedisElector,
 		gocron:   g,
 		store:    store,
 		exec:     exec,
+		elect:    e,
 		interval: interval,
 		log:      logx.With(log),
 		local:    make(map[string]localEntry),
@@ -132,7 +134,14 @@ func ValidateSchedule(schedule string, withSeconds bool) error {
 
 func (s *Scheduler) add(id string, d jobstore.JobDef) {
 	task := gocron.NewTask(func() {
-		s.exec.Run(context.Background(), id)
+		ctx := context.Background()
+		// gocron checks the elector when it dispatches the job; check the lease
+		// once more at execution time to close the gap for queued/singleton jobs.
+		if err := s.elect.IsLeader(ctx); err != nil {
+			s.log.Debugf("[scheduler] skip %s: lease lost before execution", id)
+			return
+		}
+		s.exec.Run(ctx, id)
 	})
 	opts := []gocron.JobOption{
 		gocron.WithName(d.Name),
