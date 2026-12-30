@@ -90,7 +90,7 @@ type Engine struct {
 
 // New constructs and wires up an Engine. It pings Redis and, if Seed is
 // provided, populates the store when empty.
-func New(ctx context.Context, cfg Config) (*Engine, error) {
+func New(ctx context.Context, cfg Config) (eng *Engine, err error) {
 	if cfg.InstanceID == "" {
 		cfg.InstanceID, _ = os.Hostname()
 	}
@@ -120,6 +120,19 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		ReadTimeout:  ioTimeout,
 		WriteTimeout: ioTimeout,
 	})
+	// The elector starts campaigning immediately. If construction fails after
+	// that point we must stop it and close the client, otherwise a "ghost
+	// leader" keeps renewing the lock forever with no scheduler behind it.
+	var e *elector.RedisElector
+	defer func() {
+		if err == nil {
+			return
+		}
+		if e != nil {
+			e.Close()
+		}
+		_ = rdb.Close()
+	}()
 	if err := rdb.Ping(ctx).Err(); err != nil {
 		return nil, fmt.Errorf("redis ping failed: %w", err)
 	}
@@ -131,7 +144,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	exec := executor.New(store, cfg.InstanceID, cfg.Funcs, lg)
 	exec.SetAllowShell(cfg.AllowShell)
 	exec.SetHTTPTimeout(cfg.HTTPTimeout)
-	e := elector.New(rdb, cfg.ElectorKey, cfg.InstanceID, cfg.ElectorTTL, lg)
+	e = elector.New(rdb, cfg.ElectorKey, cfg.InstanceID, cfg.ElectorTTL, lg)
 	sched, err := scheduler.New(store, exec, e, cfg.Reconcile, lg)
 	if err != nil {
 		return nil, fmt.Errorf("create scheduler failed: %w", err)
@@ -142,7 +155,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	api.SetToken(cfg.AdminToken)
 	api.SetAllowShell(cfg.AllowShell)
 
-	eng := &Engine{
+	eng = &Engine{
 		cfg:     cfg,
 		rdb:     rdb,
 		store:   store,
