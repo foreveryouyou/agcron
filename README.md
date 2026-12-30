@@ -433,9 +433,9 @@ INSTANCE_ID=cron-a REDIS_ADDR=localhost:6379 go run .
 
 ## 自定义 Logger
 
-库内部所有日志都通过 `logx.Logger` 接口输出，默认的 `logx.Default()` 使用标准库 `log` 向 stderr 写入并带 `[INFO]`/`[WARN]`/`[ERROR]`/`[DEBUG]` 级别前缀。
+库内部所有日志都通过 `logx.Logger` 接口输出，默认的 `logx.Default()` 使用标准库 `log/slog` 以文本格式向 stderr 写入，并开启 DEBUG 级别（级别字段为 `level=DEBUG/INFO/WARN/ERROR`）。
 
-如需接入 zap / slog / logrus 等，只需实现该接口并在 `Config.Logger` 中传入：
+如需接入 zap / logrus 等第三方库，只需实现该接口并在 `Config.Logger` 中传入：
 
 ```go
 type Logger interface {
@@ -446,17 +446,12 @@ type Logger interface {
 }
 ```
 
-```go
-// 例：用标准库的 slog 适配
-type slogAdapter struct{ l *slog.Logger }
-func (s slogAdapter) Debugf(f string, a ...any) { s.l.Debug(fmt.Sprintf(f, a...)) }
-func (s slogAdapter) Infof(f string, a ...any)  { s.l.Info(fmt.Sprintf(f, a...)) }
-func (s slogAdapter) Warnf(f string, a ...any)  { s.l.Warn(fmt.Sprintf(f, a...)) }
-func (s slogAdapter) Errorf(f string, a ...any) { s.l.Error(fmt.Sprintf(f, a...)) }
+若应用已配置好 `log/slog`，可直接用 `logx.FromSlog` 复用：
 
+```go
 eng, _ := agcron.New(ctx, agcron.Config{
 	// ...
-	Logger: slogAdapter{l: slog.Default()},
+	Logger: logx.FromSlog(slog.Default()),
 })
 ```
 

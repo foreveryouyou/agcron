@@ -1,10 +1,12 @@
 // Package logx defines a small logging interface used across agcron so that
 // callers can plug in their own logger (zap, slog, logrus, ...) instead of the
-// standard library logger. A default implementation is provided via Default.
+// standard library logger. A default implementation backed by log/slog is
+// provided via Default.
 package logx
 
 import (
-	"log"
+	"fmt"
+	"log/slog"
 	"os"
 )
 
@@ -21,32 +23,43 @@ type Logger interface {
 	Errorf(format string, args ...any)
 }
 
-// stdLogger is the default Logger backed by the standard library "log".
-// It prefixes each line with the level so output stays readable.
-type stdLogger struct {
-	l *log.Logger
+// slogLogger adapts a *slog.Logger to the Logger interface.
+type slogLogger struct {
+	l *slog.Logger
 }
 
-// Default returns a Logger that writes to stderr using the standard library
-// logger, tagging each line with its level.
+// Default returns a Logger backed by log/slog that writes text-format records
+// to stderr. Debug level is enabled so that Debugf messages are emitted.
 func Default() Logger {
-	return &stdLogger{l: log.New(os.Stderr, "", log.LstdFlags)}
+	return FromSlog(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	})))
 }
 
-func (s *stdLogger) Debugf(format string, args ...any) {
-	s.l.Printf("[DEBUG] "+format, args...)
+// FromSlog wraps a *slog.Logger as a Logger, allowing callers to reuse their
+// existing slog configuration (handler, level, attributes). A nil logger falls
+// back to Default.
+func FromSlog(l *slog.Logger) Logger {
+	if l == nil {
+		return Default()
+	}
+	return &slogLogger{l: l}
 }
 
-func (s *stdLogger) Infof(format string, args ...any) {
-	s.l.Printf("[INFO] "+format, args...)
+func (s *slogLogger) Debugf(format string, args ...any) {
+	s.l.Debug(fmt.Sprintf(format, args...))
 }
 
-func (s *stdLogger) Warnf(format string, args ...any) {
-	s.l.Printf("[WARN] "+format, args...)
+func (s *slogLogger) Infof(format string, args ...any) {
+	s.l.Info(fmt.Sprintf(format, args...))
 }
 
-func (s *stdLogger) Errorf(format string, args ...any) {
-	s.l.Printf("[ERROR] "+format, args...)
+func (s *slogLogger) Warnf(format string, args ...any) {
+	s.l.Warn(fmt.Sprintf(format, args...))
+}
+
+func (s *slogLogger) Errorf(format string, args ...any) {
+	s.l.Error(fmt.Sprintf(format, args...))
 }
 
 // Noop returns a Logger that discards everything. Useful for tests or silent runs.
@@ -61,7 +74,7 @@ func (noopLogger) Infof(format string, args ...any)  {}
 func (noopLogger) Warnf(format string, args ...any)  {}
 func (noopLogger) Errorf(format string, args ...any) {}
 
-// withLogger returns lg when non-nil, otherwise the Default logger. It is a
+// With returns lg when non-nil, otherwise the Default logger. It is a
 // convenience so constructors can accept a nullable Logger and always end up
 // with a usable one.
 func With(lg Logger) Logger {
