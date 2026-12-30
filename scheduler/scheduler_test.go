@@ -75,6 +75,15 @@ func (m *memStore) LastExecution(_ context.Context, id string) (jobstore.Executi
 	return rec, ok, nil
 }
 
+func (m *memStore) ExecutionHistory(_ context.Context, id string, opts jobstore.HistoryOptions) ([]jobstore.ExecutionRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rec, ok := m.execs[id]; ok {
+		return []jobstore.ExecutionRecord{rec}, nil
+	}
+	return nil, nil
+}
+
 func newTestScheduler(t *testing.T, store jobstore.Store) *Scheduler {
 	t.Helper()
 	mr := miniredis.RunT(t)

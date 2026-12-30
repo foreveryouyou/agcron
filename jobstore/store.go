@@ -36,17 +36,20 @@ type Store interface {
 	// Delete removes the job with the given ID.
 	Delete(ctx context.Context, id string) error
 	// OnExecuted records the result of a single job execution. Implementations
-	// keep only the most recent result per job (overwrite semantics). The
-	// executor calls this once after every run (on the leader instance).
+	// overwrite the latest result per job and may also append to an execution
+	// history. The executor calls this once after every run (on the leader).
 	OnExecuted(ctx context.Context, rec ExecutionRecord) error
 	// LastExecution returns the most recent execution record for the job, or
 	// ok=false when none has been recorded yet.
 	LastExecution(ctx context.Context, jobID string) (ExecutionRecord, bool, error)
+	// ExecutionHistory returns a job's execution records, newest first, bounded
+	// by opts. Since/Until filter on CreatedAt (inclusive).
+	ExecutionHistory(ctx context.Context, jobID string, opts HistoryOptions) ([]ExecutionRecord, error)
 }
 
 // ExecutionRecord describes the outcome of one job execution. It is recorded by
 // the executor via Store.OnExecuted and can be retrieved through
-// Store.LastExecution or the admin API. Only the latest record per job is kept.
+// Store.LastExecution, Store.ExecutionHistory or the admin API.
 type ExecutionRecord struct {
 	JobID      string    `json:"job_id"`                // matches JobDef.ID
 	JobName    string    `json:"job_name"`              // denormalized for display
@@ -160,6 +163,9 @@ func (s *RedisStore) jobsKey() string { return s.prefix + ":jobs" }
 // execKey returns the hash key for last executions under this store's prefix.
 func (s *RedisStore) execKey() string { return s.prefix + ":executions" }
 
+// historyKey returns the list key storing a job's execution history.
+func (s *RedisStore) historyKey(jobID string) string { return s.prefix + ":history:" + jobID }
+
 // Ensure RedisStore satisfies the Store interface at compile time.
 var _ Store = (*RedisStore)(nil)
 
@@ -210,11 +216,28 @@ func (s *RedisStore) Delete(ctx context.Context, id string) error {
 }
 
 func (s *RedisStore) OnExecuted(ctx context.Context, rec ExecutionRecord) error {
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now()
+	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	return s.client.HSet(ctx, s.execKey(), rec.JobID, raw).Err()
+	cmds, err := s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.HSet(ctx, s.execKey(), rec.JobID, raw)
+		pipe.LPush(ctx, s.historyKey(rec.JobID), raw)
+		pipe.LTrim(ctx, s.historyKey(rec.JobID), 0, MaxHistoryLimit-1)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, cmd := range cmds {
+		if err := cmd.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *RedisStore) LastExecution(ctx context.Context, jobID string) (ExecutionRecord, bool, error) {
@@ -230,6 +253,35 @@ func (s *RedisStore) LastExecution(ctx context.Context, jobID string) (Execution
 		return ExecutionRecord{}, false, err
 	}
 	return rec, true, nil
+}
+
+// ExecutionHistory reads the job's history list (newest first) and applies
+// CreatedAt bounds and limit in memory; the list is capped at MaxHistoryLimit.
+func (s *RedisStore) ExecutionHistory(ctx context.Context, jobID string, opts HistoryOptions) ([]ExecutionRecord, error) {
+	opts = opts.Normalize()
+	raws, err := s.client.LRange(ctx, s.historyKey(jobID), 0, MaxHistoryLimit-1).Result()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ExecutionRecord, 0, len(raws))
+	for _, raw := range raws {
+		var rec ExecutionRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			s.log.Warnf("[jobstore] skip corrupt history entry for %q: %v", jobID, err)
+			continue
+		}
+		if !opts.Since.IsZero() && rec.CreatedAt.Before(opts.Since) {
+			continue
+		}
+		if !opts.Until.IsZero() && rec.CreatedAt.After(opts.Until) {
+			continue
+		}
+		out = append(out, rec)
+		if len(out) >= opts.Limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 // SeedIfEmpty populates the store with defs only when it is empty, so the demo
