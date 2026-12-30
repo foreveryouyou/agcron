@@ -12,7 +12,7 @@
   - `http`：对外发起 HTTP 请求任务。
   - `shell`：在 Leader 实例上通过系统 Shell（`/bin/sh -c`）执行命令，支持管道 / 重定向 / 环境变量，可配置工作目录与超时。
 - **可插拔存储**：`jobstore.Store` 是接口，默认 Redis 实现，另含 MySQL 实现示例，可自行扩展；额外实现可选的 `jobstore.Pager` 即可把筛选 / 排序 / 分页下推到自己的存储。
-- **Admin HTTP 控制面**：查看状态 / 列出任务（支持搜索、排序、分页）/ 创建 / 删除 / 启停任务；可选 `AdminToken` 鉴权。
+- **Admin HTTP 控制面**：查看状态 / 列出任务（支持搜索、排序、分页）/ 创建 / 删除 / 启停任务；可选 HTTP Basic Auth（`AdminUser` / `AdminToken`）鉴权。
 - **超时与可观测**：任务 / HTTP / reconciler / 执行记录写入均有超时边界，gocron 内部错误接入自定义 logger，panic 与非 2xx 记为失败。
 - **默认安全**：`shell` 任务默认禁用（需 `AllowShell`），`/run` 仅 Leader 可用且有并发上限。
 
@@ -115,7 +115,8 @@ func main() {
 | `Seed`        | 仅当存储为空时写入的初始化任务                               |
 | `AdminAddr`   | 非空时在该地址启动 Admin HTTP 服务                           |
 | `AdminPrefix` | Admin UI/API 的 URL 前缀，默认 `/agcron`；设为 `/` 可挂载在根路径 |
-| `AdminToken`  | 可选的 Admin 共享密钥；非空时整个 UI/API 需带 `X-Admin-Token`（或 `Authorization: Bearer`、`?token=`） |
+| `AdminUser`   | 可选的 Admin HTTP Basic Auth 用户名，默认 `admin`                      |
+| `AdminToken`  | 可选的 Admin HTTP Basic Auth 密码；非空时整个 UI/API 需提供 Basic 凭据（如 `curl -u admin:s3cr3t`） |
 | `AllowShell`  | 是否允许 `shell` 任务，**默认 false**；开启后 Admin 可创建在 Leader 上执行任意命令的任务 |
 | `HTTPTimeout` | `http` 任务的客户端超时，`<=0` 表示 10s                      |
 | `JobTimeout`  | 传给任务函数 / HTTP / shell 的 ctx 超时，`<=0` 表示不限制     |
@@ -271,7 +272,9 @@ curl http://localhost:8080/agcron/api/jobs/job-http
 >
 > 任意实例收到写入请求后写入共享存储，reconciler 会在各实例上周期对齐，因此**单机写入即可收敛整个集群**。
 >
-> **安全提示**：`AdminToken` 为空时管理面不鉴权，请只在可信网络内监听；`AllowShell` 默认关闭，开启后管理面等同于 Leader 上的命令执行入口，务必与 `AdminToken` 同时使用。
+> 设置 `AdminToken` 后，浏览器访问内嵌 UI 会弹出原生 Basic Auth 登录框，登录后同源的页面与 API 请求会自动携带凭据；无需在 URL 中传递密钥。
+>
+> **安全提示**：`AdminToken` 为空时管理面不鉴权，请只在可信网络内监听；`AllowShell` 默认关闭，开启后管理面等同于 Leader 上的命令执行入口，务必与 `AdminToken` 同时使用，并配合 HTTPS（Basic Auth 凭据仅做 Base64 编码，明文传输会被嗅探）。
 
 `GET /agcron/api/jobs` 支持搜索、排序与分页，参数全部可选：
 

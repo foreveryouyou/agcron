@@ -33,7 +33,8 @@ type API struct {
 	log        logx.Logger
 	prefix     string          // URL prefix of the admin UI/API, e.g. "/agcron"
 	funcs      func() []string // returns registered func names; optional, nil means "unknown"
-	token      string          // optional shared secret guarding the whole admin surface
+	authUser   string          // HTTP Basic Auth username guarding the whole admin surface
+	authPass   string          // HTTP Basic Auth password; empty keeps admin unauthenticated
 	allowShell bool            // whether the API may create/update shell jobs
 }
 
@@ -101,10 +102,23 @@ func (a *API) Prefix() string { return a.prefix }
 // so GET /api/funcs can offer them to the UI when creating func-type jobs.
 func (a *API) SetFuncNames(fn func() []string) { a.funcs = fn }
 
-// SetToken guards the whole admin surface with a shared secret. An empty token
-// keeps the historical unauthenticated behaviour; callers exposing the admin
-// port outside a trusted network should always set one.
-func (a *API) SetToken(token string) { a.token = token }
+// SetToken sets the HTTP Basic Auth password guarding the whole admin surface.
+// An empty password keeps the historical unauthenticated behaviour; callers
+// exposing the admin port outside a trusted network should always set one.
+// The username defaults to "admin" and can be changed with SetBasicAuth.
+func (a *API) SetToken(token string) { a.SetBasicAuth(a.authUser, token) }
+
+// SetBasicAuth guards the whole admin surface with HTTP Basic Auth. An empty
+// password disables authentication. An empty username falls back to "admin".
+// Browsers prompt once for the built-in UI and then attach the credentials to
+// every same-origin API call automatically, so no secret ever needs to appear
+// in the page's JavaScript or in a URL query parameter.
+func (a *API) SetBasicAuth(user, pass string) {
+	if user == "" {
+		user = "admin"
+	}
+	a.authUser, a.authPass = user, pass
+}
 
 // SetAllowShell controls whether the admin API may create or update shell jobs.
 func (a *API) SetAllowShell(v bool) { a.allowShell = v }
@@ -119,20 +133,16 @@ func (a *API) checkShell(d jobstore.JobDef) error {
 	return nil
 }
 
-// requireToken accepts the secret in X-Admin-Token, in an Authorization:
-// Bearer header, or in a ?token= query parameter (the latter exists only so a
-// browser can open the built-in UI; it may end up in access logs).
-func (a *API) requireToken(next http.Handler) http.Handler {
+// requireBasicAuth enforces HTTP Basic Auth on both the UI and the API. The
+// WWW-Authenticate challenge triggers the browser's native login dialog for
+// the built-in UI, and works with standard clients such as curl -u.
+func (a *API) requireBasicAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := r.Header.Get("X-Admin-Token")
-		if got == "" {
-			got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		}
-		if got == "" {
-			got = r.URL.Query().Get("token")
-		}
-		if subtle.ConstantTimeCompare([]byte(got), []byte(a.token)) != 1 {
-			w.Header().Set("WWW-Authenticate", "Bearer")
+		user, pass, ok := r.BasicAuth()
+		if !ok ||
+			subtle.ConstantTimeCompare([]byte(user), []byte(a.authUser)) != 1 ||
+			subtle.ConstantTimeCompare([]byte(pass), []byte(a.authPass)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Basic realm="agcron admin", charset="UTF-8"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
@@ -160,8 +170,8 @@ func (a *API) Mux() http.Handler {
 		// (ERR_TOO_MANY_REDIRECTS)。模板渲染不依赖请求路径,直接复用 ui 即可。
 		mux.HandleFunc(p, ui.ServeHTTP)
 	}
-	if a.token != "" {
-		return a.requireToken(mux)
+	if a.authPass != "" {
+		return a.requireBasicAuth(mux)
 	}
 	return mux
 }

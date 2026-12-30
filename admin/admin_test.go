@@ -2,6 +2,7 @@ package admin_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -48,29 +49,60 @@ func request(mux http.Handler, method, path, body string, headers map[string]str
 	return w
 }
 
-func TestAdminTokenGuard(t *testing.T) {
+func basicAuth(user, pass string) string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+}
+
+func TestAdminBasicAuthGuard(t *testing.T) {
 	api, _, _ := newAPI(t)
-	api.SetToken("s3cr3t")
+	api.SetToken("s3cr3t") // defaults to username "admin"
 	mux := api.Mux()
 
-	if w := request(mux, http.MethodGet, "/agcron/api/status?with_jobs=0", "", nil); w.Code != 401 {
-		t.Fatalf("missing token -> %d, want 401", w.Code)
+	w := request(mux, http.MethodGet, "/agcron/api/status?with_jobs=0", "", nil)
+	if w.Code != 401 {
+		t.Fatalf("missing auth -> %d, want 401", w.Code)
+	}
+	if got := w.Header().Get("WWW-Authenticate"); !strings.HasPrefix(got, "Basic ") {
+		t.Fatalf("WWW-Authenticate = %q, want Basic challenge", got)
+	}
+	for name, hdr := range map[string]string{
+		"wrong password": basicAuth("admin", "wrong"),
+		"wrong user":     basicAuth("other", "s3cr3t"),
+		"old x-token":    "",
+		"old bearer":     "Bearer s3cr3t",
+	} {
+		headers := map[string]string{"Authorization": hdr}
+		if name == "old x-token" {
+			headers = map[string]string{"X-Admin-Token": "s3cr3t"}
+		}
+		if w := request(mux, http.MethodGet, "/agcron/api/status?with_jobs=0", "", headers); w.Code != 401 {
+			t.Fatalf("%s -> %d, want 401", name, w.Code)
+		}
+	}
+	if w := request(mux, http.MethodGet, "/agcron/api/status?with_jobs=0&token=s3cr3t", "", nil); w.Code != 401 {
+		t.Fatalf("old query token -> %d, want 401", w.Code)
+	}
+
+	// Both the built-in UI and its API calls are protected by the same credentials.
+	for _, p := range []string{"/agcron", "/agcron/", "/agcron/api/status?with_jobs=0"} {
+		if w := request(mux, http.MethodGet, p, "",
+			map[string]string{"Authorization": basicAuth("admin", "s3cr3t")}); w.Code != 200 {
+			t.Fatalf("GET %s with basic auth -> %d, want 200", p, w.Code)
+		}
+	}
+}
+
+func TestAdminCustomBasicAuthUser(t *testing.T) {
+	api, _, _ := newAPI(t)
+	api.SetBasicAuth("ops", "p@ss")
+	mux := api.Mux()
+	if w := request(mux, http.MethodGet, "/agcron/api/status?with_jobs=0", "",
+		map[string]string{"Authorization": basicAuth("admin", "p@ss")}); w.Code != 401 {
+		t.Fatalf("default user with custom user configured -> %d, want 401", w.Code)
 	}
 	if w := request(mux, http.MethodGet, "/agcron/api/status?with_jobs=0", "",
-		map[string]string{"X-Admin-Token": "wrong"}); w.Code != 401 {
-		t.Fatalf("wrong token -> %d, want 401", w.Code)
-	}
-	for name, tc := range map[string]struct {
-		path    string
-		headers map[string]string
-	}{
-		"header":  {"/agcron/api/status?with_jobs=0", map[string]string{"X-Admin-Token": "s3cr3t"}},
-		"bearer":  {"/agcron/api/status?with_jobs=0", map[string]string{"Authorization": "Bearer s3cr3t"}},
-		"browser": {"/agcron/api/status?with_jobs=0&token=s3cr3t", nil},
-	} {
-		if w := request(mux, http.MethodGet, tc.path, "", tc.headers); w.Code != 200 {
-			t.Fatalf("%s token -> %d, want 200", name, w.Code)
-		}
+		map[string]string{"Authorization": basicAuth("ops", "p@ss")}); w.Code != 200 {
+		t.Fatalf("custom user -> %d, want 200", w.Code)
 	}
 }
 

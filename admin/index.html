@@ -623,8 +623,11 @@ function fmtTime(iso) {
 
 function badge(cls, text) { return `<span class="badge ${cls}">${esc(text)}</span>`; }
 
+// 启用 HTTP Basic Auth 时，浏览器在打开本页时弹一次登录框并缓存凭据；
+// 这里显式声明 same-origin，确保后续所有同源 fetch 自动带上 Authorization，
+// 无需在页面里保存或拼接密码（也不再使用 URL ?token= 参数）。
 async function api(path, method = 'GET', body) {
-  const opts = { method, headers: {} };
+  const opts = { method, headers: {}, credentials: 'same-origin' };
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
@@ -639,7 +642,7 @@ async function api(path, method = 'GET', body) {
 // 任务列表接口的响应体仍是任务数组（保持对旧调用方兼容），
 // 满足条件的总数放在 X-Total-Count 响应头里，这里一并取出。
 async function apiPage(path) {
-  const res = await fetch(API_PREFIX + '/' + path);
+  const res = await fetch(API_PREFIX + '/' + path, { credentials: 'same-origin' });
   let items = null;
   try { items = await res.json(); } catch (e) { /* non-JSON response */ }
   if (!res.ok) throw new Error((items && items.error) || ('HTTP ' + res.status));

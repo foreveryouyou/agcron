@@ -56,7 +56,8 @@ type Config struct {
 	Seed        []jobstore.JobDef     // seeded only when the store is empty
 	AdminAddr   string                // if non-empty, serves the admin HTTP API here
 	AdminPrefix string                // URL prefix of the admin UI/API; empty means "/agcron", "/" mounts at the server root
-	AdminToken  string                // optional shared secret for the admin API/UI; empty keeps it unauthenticated
+	AdminUser   string                // optional HTTP Basic Auth username for the admin UI/API; defaults to "admin"
+	AdminToken  string                // optional HTTP Basic Auth password for the admin UI/API; empty keeps it unauthenticated
 	AllowShell  bool                  // opt-in for shell jobs; false by default (they execute commands on the leader)
 	HTTPTimeout time.Duration         // timeout for http jobs; <=0 means 10s
 	JobTimeout  time.Duration         // deadline for the ctx passed to a job; <=0 means unlimited
@@ -155,7 +156,7 @@ func New(ctx context.Context, cfg Config) (eng *Engine, err error) {
 	sched.SetJobTimeout(cfg.JobTimeout)
 	api := admin.NewWithPrefix(store, cfg.InstanceID, e, sched, cfg.AdminPrefix, lg)
 	api.SetFuncNames(exec.FuncNames)
-	api.SetToken(cfg.AdminToken)
+	api.SetBasicAuth(cfg.AdminUser, cfg.AdminToken)
 	api.SetAllowShell(cfg.AllowShell)
 
 	eng = &Engine{
