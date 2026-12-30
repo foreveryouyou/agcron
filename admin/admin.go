@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -238,27 +239,44 @@ func (a *API) jobs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) jobByID(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimPrefix(r.URL.Path, a.prefix+"/api/jobs/")
-	jobID, _, _ := strings.Cut(id, "/")
+	rest := strings.TrimPrefix(r.URL.Path, a.prefix+"/api/jobs/")
+	jobID, action, _ := strings.Cut(rest, "/")
 	if jobID == "" {
 		w.WriteHeader(404)
 		return
 	}
-	switch {
-	case strings.HasSuffix(r.URL.Path, "/pause"):
-		a.setEnabled(w, r, jobID, false)
-	case strings.HasSuffix(r.URL.Path, "/resume"):
-		a.setEnabled(w, r, jobID, true)
-	case strings.HasSuffix(r.URL.Path, "/run"):
+	switch action {
+	case "pause", "resume", "run":
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if !a.sched.RunNow(r.Context(), jobID) {
-			writeJSON(w, 404, map[string]string{"error": "job not found"})
-			return
+		switch action {
+		case "pause":
+			a.setEnabled(w, r, jobID, false)
+		case "resume":
+			a.setEnabled(w, r, jobID, true)
+		case "run":
+			switch err := a.sched.RunNow(r.Context(), jobID); {
+			case err == nil:
+				writeJSON(w, 200, map[string]string{"ok": "true", "job_id": jobID, "triggered_on": a.instID})
+			case errors.Is(err, scheduler.ErrNotLeader):
+				writeJSON(w, 403, map[string]string{"error": "only the leader can run jobs"})
+			case errors.Is(err, scheduler.ErrJobNotFound):
+				writeJSON(w, 404, map[string]string{"error": "job not found"})
+			case errors.Is(err, scheduler.ErrRunBusy):
+				writeJSON(w, 429, map[string]string{"error": "too many manual runs"})
+			default:
+				writeJSON(w, 500, map[string]string{"error": err.Error()})
+			}
 		}
-		writeJSON(w, 200, map[string]string{"ok": "true", "job_id": jobID, "triggered_on": a.instID})
+		return
+	case "", "/":
+	default:
+		w.WriteHeader(404)
+		return
+	}
+	switch {
 	case r.Method == http.MethodPut:
 		// update an existing job: 409-free, but the job must already exist
 		var d jobstore.JobDef

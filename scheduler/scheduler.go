@@ -6,6 +6,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -16,6 +17,16 @@ import (
 	"github.com/foreveryouyou/agcron/executor"
 	"github.com/foreveryouyou/agcron/jobstore"
 	"github.com/foreveryouyou/agcron/logx"
+)
+
+// Manual runs bypass gocron entirely, so they need their own concurrency gate.
+// Without one, repeated POST /run requests spawn unbounded goroutines.
+const maxManualRuns = 8
+
+var (
+	ErrJobNotFound = errors.New("job not found")
+	ErrNotLeader   = errors.New("not leader")
+	ErrRunBusy     = errors.New("too many manual runs")
 )
 
 type localEntry struct {
@@ -39,6 +50,7 @@ type Scheduler struct {
 
 	stopCh chan struct{}
 	wg     sync.WaitGroup
+	runs   chan struct{} // bounds concurrent manual runs
 }
 
 // New constructs a Scheduler. interval controls how often the reconciler polls
@@ -61,6 +73,7 @@ func New(store jobstore.Store, exec *executor.Executor, e *elector.RedisElector,
 		log:      logx.With(log),
 		local:    make(map[string]localEntry),
 		stopCh:   make(chan struct{}),
+		runs:     make(chan struct{}, maxManualRuns),
 	}, nil
 }
 
@@ -164,23 +177,37 @@ func (s *Scheduler) add(id string, d jobstore.JobDef) {
 	s.log.Infof("[reconcile] added job %q (%s, seconds=%v) -> %s", d.Name, d.Schedule, d.WithSeconds, job.ID())
 }
 
-// RunNow triggers an immediate execution of the job on the instance receiving
-// the request, outside its regular schedule. It is used by the admin API for
-// manual runs and returns false when the job does not exist in the store.
+// RunNow triggers an immediate execution of a job on the leader instance,
+// outside its regular schedule. It is used by the admin API for manual runs.
 // Unlike scheduled runs, a manual run executes the job even when it is
 // disabled (paused).
 //
+// Only the leader may trigger a manual run, and at most maxManualRuns of them
+// can be in flight, so the admin API can never be used to launch unbounded
+// work (or to make a follower execute a job behind the elector's back).
+//
 // The run is started asynchronously: this method returns as soon as the run
-// has been launched, so a long-running job never blocks the admin HTTP request
-// (which used to hang for the whole job duration). The execution runs on a
-// context detached from ctx, because the request context is cancelled the
-// moment the HTTP handler returns and would otherwise abort the job instantly.
-func (s *Scheduler) RunNow(ctx context.Context, id string) bool {
-	if _, ok, err := s.store.Get(ctx, id); err != nil || !ok {
-		return false
+// has been launched, so a long-running job never blocks the admin HTTP request.
+// The execution runs on a context detached from ctx, because the request
+// context is cancelled the moment the HTTP handler returns and would otherwise
+// abort the job instantly.
+func (s *Scheduler) RunNow(ctx context.Context, id string) error {
+	if err := s.elect.IsLeader(ctx); err != nil {
+		return ErrNotLeader
+	}
+	if _, ok, err := s.store.Get(ctx, id); err != nil {
+		return err
+	} else if !ok {
+		return ErrJobNotFound
+	}
+	select {
+	case s.runs <- struct{}{}:
+	default:
+		return ErrRunBusy
 	}
 	runCtx := context.WithoutCancel(ctx) // keep ctx values, drop its cancellation/deadline
 	go func() {
+		defer func() { <-s.runs }()
 		defer func() {
 			if r := recover(); r != nil {
 				// a panic in user code would otherwise crash the whole process
@@ -189,7 +216,7 @@ func (s *Scheduler) RunNow(ctx context.Context, id string) bool {
 		}()
 		s.exec.ForceRun(runCtx, id)
 	}()
-	return true
+	return nil
 }
 
 func (s *Scheduler) Stop() {
