@@ -54,9 +54,10 @@ type Scheduler struct {
 	mu    sync.Mutex
 	local map[string]localEntry
 
-	stopCh chan struct{}
-	wg     sync.WaitGroup
-	runs   chan struct{} // bounds concurrent manual runs
+	stopCh   chan struct{}
+	wg       sync.WaitGroup
+	stopOnce sync.Once
+	runs     chan struct{} // bounds concurrent manual runs
 
 	jobTimeout atomic.Int64 // nanoseconds; <=0 means no deadline for job funcs
 }
@@ -252,8 +253,11 @@ func (s *Scheduler) RunNow(ctx context.Context, id string) error {
 	return nil
 }
 
+// Stop is idempotent: a second call used to panic on close(stopCh).
 func (s *Scheduler) Stop() {
-	close(s.stopCh)
-	s.wg.Wait()
-	_ = s.gocron.Shutdown()
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+		s.wg.Wait()
+		_ = s.gocron.Shutdown()
+	})
 }
