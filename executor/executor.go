@@ -271,6 +271,7 @@ func (e *Executor) doShell(ctx context.Context, d jobstore.JobDef) (result strin
 		defer cancel()
 	}
 	cmd := exec.CommandContext(runCtx, "/bin/sh", "-c", cfg.Command)
+	configureShellProcess(cmd)
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
 	}
@@ -280,7 +281,8 @@ func (e *Executor) doShell(ctx context.Context, d jobstore.JobDef) (result strin
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
 	}
-	var buf bytes.Buffer
+	var buf cappedBuffer
+	buf.max = maxShellOutput
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 	if err := cmd.Run(); err != nil {
@@ -290,6 +292,37 @@ func (e *Executor) doShell(ctx context.Context, d jobstore.JobDef) (result strin
 	out := strings.TrimSpace(buf.String())
 	e.log.Debugf("[exec %s] shell job %q done: %s", e.instID, d.Name, truncate(out))
 	return out, nil
+}
+
+const maxShellOutput = 1 << 20 // 1MB ceiling for captured shell output
+
+// cappedBuffer bounds the memory a noisy shell job can consume. It reports the
+// full length as written so the child never sees a broken pipe; the rest is
+// simply discarded after the cap is reached.
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	room := b.max - b.buf.Len()
+	if room <= 0 {
+		return n, nil
+	}
+	if len(p) > room {
+		p = p[:room]
+	}
+	_, err := b.buf.Write(p)
+	return n, err
+}
+
+func (b *cappedBuffer) String() string {
+	s := b.buf.String()
+	if b.buf.Len() >= b.max {
+		s += "...(truncated)"
+	}
+	return s
 }
 
 func truncate(s string) string {
