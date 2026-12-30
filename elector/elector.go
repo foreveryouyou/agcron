@@ -204,11 +204,13 @@ func (e *RedisElector) setToken(tok uint64) {
 // systems that need to reject writes from a stale leader. It returns 0 when
 // this instance is not the leader (or has never won an election).
 func (e *RedisElector) FencingToken() uint64 {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if !e.isLeader {
+	// Check the authoritative lease, not the local flag: the latter may still
+	// be true for up to one heartbeat after a takeover.
+	if err := e.IsLeader(context.Background()); err != nil {
 		return 0
 	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	return e.token
 }
 
