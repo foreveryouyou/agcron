@@ -19,10 +19,11 @@ var errNotLeader = errors.New("not leader")
 // that it is atomic. A plain GET followed by PEXPIRE/DEL can renew or delete a
 // lock that expired in between and now belongs to another instance.
 var (
-	// KEYS: lock key. ARGV: instance id, ttl in milliseconds.
+	// KEYS: lock key, epoch key. ARGV: instance id, ttl in milliseconds.
+	// Returns the new fencing token (epoch), or 0 when the lock is held.
 	acquireScript = redis.NewScript(`
 if redis.call("SET", KEYS[1], ARGV[1], "NX", "PX", ARGV[2]) then
-  return 1
+  return redis.call("INCR", KEYS[2])
 end
 return 0
 `)
@@ -40,6 +41,13 @@ if redis.call("GET", KEYS[1]) == ARGV[1] then
 end
 return 0
 `)
+	// KEYS: lock key. ARGV: instance id.
+	checkScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return 1
+end
+return 0
+`)
 )
 
 // RedisElector implements gocron's Elector interface (IsLeader(context.Context) error)
@@ -54,6 +62,7 @@ type RedisElector struct {
 
 	mu       sync.RWMutex
 	isLeader bool
+	token    uint64
 
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -80,6 +89,10 @@ func New(client *redis.Client, key, id string, ttl time.Duration, log logx.Logge
 	return e
 }
 
+// epochKey holds a monotonically increasing fencing token. It never expires:
+// a new leader always gets a strictly greater token than any previous leader.
+func (e *RedisElector) epochKey() string { return e.key + ":epoch" }
+
 func (e *RedisElector) campaign() {
 	defer e.wg.Done()
 	e.try()
@@ -99,13 +112,15 @@ func (e *RedisElector) try() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	ok, err := acquireScript.Run(ctx, e.client, []string{e.key}, e.id, e.ttl.Milliseconds()).Int64()
+	epoch, err := acquireScript.Run(ctx, e.client,
+		[]string{e.key, e.epochKey()}, e.id, e.ttl.Milliseconds()).Int64()
 	if err != nil {
 		e.log.Errorf("[elector %s] acquire error: %v", e.id, err)
 		e.setLeader(false)
 		return
 	}
-	if ok == 1 {
+	if epoch > 0 {
+		e.setToken(uint64(epoch))
 		e.setLeader(true)
 		return
 	}
@@ -122,6 +137,9 @@ func (e *RedisElector) try() {
 		e.setLeader(false)
 		return
 	}
+	if tok, err := e.client.Get(ctx, e.epochKey()).Int64(); err == nil {
+		e.setToken(uint64(tok))
+	}
 	e.setLeader(true)
 }
 
@@ -130,7 +148,7 @@ func (e *RedisElector) setLeader(v bool) {
 	if e.isLeader != v {
 		e.isLeader = v
 		if v {
-			e.log.Infof("[elector %s] became LEADER", e.id)
+			e.log.Infof("[elector %s] became LEADER (epoch=%d)", e.id, e.token)
 		} else {
 			e.log.Infof("[elector %s] lost leadership", e.id)
 		}
@@ -138,14 +156,54 @@ func (e *RedisElector) setLeader(v bool) {
 	e.mu.Unlock()
 }
 
-// IsLeader implements gocron's Elector interface.
-func (e *RedisElector) IsLeader(_ context.Context) error {
+func (e *RedisElector) setToken(tok uint64) {
+	if tok == 0 {
+		return
+	}
+	e.mu.Lock()
+	e.token = tok
+	e.mu.Unlock()
+}
+
+// FencingToken returns the epoch of the lease this instance currently holds.
+// It is strictly increasing across leadership changes; pass it to downstream
+// systems that need to reject writes from a stale leader. It returns 0 when
+// this instance is not the leader (or has never won an election).
+func (e *RedisElector) FencingToken() uint64 {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if e.isLeader {
-		return nil
+	if !e.isLeader {
+		return 0
 	}
-	return errNotLeader
+	return e.token
+}
+
+// IsLeader implements gocron's Elector interface. Besides the cheap local
+// flag, it asks Redis whether the lease still belongs to this instance, so a
+// stale local leader can never pass the check after its lease was taken over.
+func (e *RedisElector) IsLeader(ctx context.Context) error {
+	e.mu.RLock()
+	local := e.isLeader
+	e.mu.RUnlock()
+	if !local {
+		return errNotLeader
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	n, err := checkScript.Run(c, e.client, []string{e.key}, e.id).Int64()
+	if err != nil {
+		e.log.Errorf("[elector %s] check lease error: %v", e.id, err)
+		e.setLeader(false)
+		return errNotLeader
+	}
+	if n != 1 {
+		e.setLeader(false)
+		return errNotLeader
+	}
+	return nil
 }
 
 // IsLeaderNow is a convenience for the /status endpoint.
