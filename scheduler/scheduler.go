@@ -75,10 +75,18 @@ func (s *Scheduler) SetJobTimeout(d time.Duration) { s.jobTimeout.Store(int64(d)
 // logger, which made those failures invisible.
 type gocronLogger struct{ l logx.Logger }
 
-func (l gocronLogger) Debug(msg string, args ...any) { l.l.Debugf("[gocron] %s %v", msg, fmt.Sprint(args...)) }
-func (l gocronLogger) Info(msg string, args ...any)  { l.l.Infof("[gocron] %s %v", msg, fmt.Sprint(args...)) }
-func (l gocronLogger) Warn(msg string, args ...any)  { l.l.Warnf("[gocron] %s %v", msg, fmt.Sprint(args...)) }
-func (l gocronLogger) Error(msg string, args ...any) { l.l.Errorf("[gocron] %s %v", msg, fmt.Sprint(args...)) }
+func (l gocronLogger) Debug(msg string, args ...any) {
+	l.l.Debugf("[gocron] %s %v", msg, fmt.Sprint(args...))
+}
+func (l gocronLogger) Info(msg string, args ...any) {
+	l.l.Infof("[gocron] %s %v", msg, fmt.Sprint(args...))
+}
+func (l gocronLogger) Warn(msg string, args ...any) {
+	l.l.Warnf("[gocron] %s %v", msg, fmt.Sprint(args...))
+}
+func (l gocronLogger) Error(msg string, args ...any) {
+	l.l.Errorf("[gocron] %s %v", msg, fmt.Sprint(args...))
+}
 
 func New(store jobstore.Store, exec *executor.Executor, e *elector.RedisElector, interval time.Duration, log logx.Logger) (*Scheduler, error) {
 	lg := logx.With(log)

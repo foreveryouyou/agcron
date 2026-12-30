@@ -73,14 +73,14 @@ var DefaultStopSignals = []os.Signal{
 
 // Engine ties together the store, executor, elector and scheduler.
 type Engine struct {
-	cfg     Config
-	rdb     *redis.Client
-	store   jobstore.Store
-	exec    *executor.Executor
-	elector *elector.RedisElector
-	sched   *scheduler.Scheduler
-	admin   *admin.API
-	log     logx.Logger
+	cfg      Config
+	rdb      *redis.Client
+	store    jobstore.Store
+	exec     *executor.Executor
+	elector  *elector.RedisElector
+	sched    *scheduler.Scheduler
+	admin    *admin.API
+	log      logx.Logger
 	adminSrv atomic.Pointer[http.Server] // set when Start serves the admin API itself
 
 	mu         sync.Mutex // guards signalStop against a concurrent Stop
