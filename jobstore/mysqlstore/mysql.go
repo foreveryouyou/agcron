@@ -369,11 +369,20 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
+// OnExecuted writes the latest result to <prefix>cron_executions (overwrite)
+// and appends a row to the monthly-partitioned <prefix>cron_execution_history
+// in the same transaction, so the two views never diverge.
 func (s *Store) OnExecuted(ctx context.Context, rec jobstore.ExecutionRecord) error {
 	if s.prefixErr != nil {
 		return s.prefixErr
 	}
-	_, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("mysqlstore: begin on_executed: %w", err)
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO `+s.execTable+`
 		 (job_id, job_name, instance, started_at, finished_at, success, error, http_status, result)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -388,6 +397,20 @@ func (s *Store) OnExecuted(ctx context.Context, rec jobstore.ExecutionRecord) er
 	if err != nil {
 		return fmt.Errorf("mysqlstore: on_executed %q: %w", rec.JobID, err)
 	}
+	// created_at defaults to CURRENT_TIMESTAMP(3) and is the partition key.
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO `+s.historyTable+`
+		 (job_id, job_name, instance, started_at, finished_at, success, error, http_status, result)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.JobID, rec.JobName, rec.Instance,
+		rec.StartedAt, rec.FinishedAt, rec.Success, nullString(rec.Error),
+		rec.HTTPStatus, nullString(rec.Result))
+	if err != nil {
+		return fmt.Errorf("mysqlstore: on_executed history %q: %w", rec.JobID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("mysqlstore: commit on_executed %q: %w", rec.JobID, err)
+	}
 	return nil
 }
 
@@ -396,26 +419,76 @@ func (s *Store) LastExecution(ctx context.Context, jobID string) (jobstore.Execu
 		return jobstore.ExecutionRecord{}, false, s.prefixErr
 	}
 	row := s.db.QueryRowContext(ctx,
-		`SELECT job_id, job_name, instance, started_at, finished_at, success, error, http_status, result
+		`SELECT job_id, job_name, instance, started_at, finished_at, success, error, http_status, result, created_at
 		 FROM `+s.execTable+` WHERE job_id = ?`, jobID)
 
+	rec, err := scanExecution(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return jobstore.ExecutionRecord{}, false, nil
+	}
+	if err != nil {
+		return jobstore.ExecutionRecord{}, false, fmt.Errorf("mysqlstore: last_execution %q: %w", jobID, err)
+	}
+	return rec, true, nil
+}
+
+// ExecutionHistory returns a job's execution records, newest first. Since/Until
+// bound created_at so MySQL can prune the monthly partitions.
+func (s *Store) ExecutionHistory(ctx context.Context, jobID string, opts jobstore.HistoryOptions) ([]jobstore.ExecutionRecord, error) {
+	if s.prefixErr != nil {
+		return nil, s.prefixErr
+	}
+	opts = opts.Normalize()
+
+	query := `SELECT job_id, job_name, instance, started_at, finished_at, success, error, http_status, result, created_at
+		 FROM ` + s.historyTable + ` WHERE job_id = ?`
+	args := []any{jobID}
+	if !opts.Since.IsZero() {
+		query += " AND created_at >= ?"
+		args = append(args, opts.Since)
+	}
+	if !opts.Until.IsZero() {
+		query += " AND created_at <= ?"
+		args = append(args, opts.Until)
+	}
+	query += " ORDER BY created_at DESC LIMIT ?"
+	args = append(args, opts.Limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("mysqlstore: execution history %q: %w", jobID, err)
+	}
+	defer rows.Close()
+
+	out := make([]jobstore.ExecutionRecord, 0, opts.Limit)
+	for rows.Next() {
+		rec, err := scanExecution(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("mysqlstore: execution history rows %q: %w", jobID, err)
+	}
+	return out, nil
+}
+
+func scanExecution(rs rowScanner) (jobstore.ExecutionRecord, error) {
 	var (
 		rec     jobstore.ExecutionRecord
 		success bool
 		errStr  sql.NullString
 		resStr  sql.NullString
 	)
-	if err := row.Scan(&rec.JobID, &rec.JobName, &rec.Instance,
-		&rec.StartedAt, &rec.FinishedAt, &success, &errStr, &rec.HTTPStatus, &resStr); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return jobstore.ExecutionRecord{}, false, nil
-		}
-		return jobstore.ExecutionRecord{}, false, fmt.Errorf("mysqlstore: last_execution %q: %w", jobID, err)
+	if err := rs.Scan(&rec.JobID, &rec.JobName, &rec.Instance,
+		&rec.StartedAt, &rec.FinishedAt, &success, &errStr, &rec.HTTPStatus, &resStr, &rec.CreatedAt); err != nil {
+		return jobstore.ExecutionRecord{}, err
 	}
 	rec.Success = success
 	rec.Error = errStr.String
 	rec.Result = resStr.String
-	return rec, true, nil
+	return rec, nil
 }
 
 // nullString wraps a Go string into a sql.NullString (empty => NULL).

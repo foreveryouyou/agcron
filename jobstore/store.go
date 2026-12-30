@@ -75,7 +75,8 @@ type HistoryOptions struct {
 	Limit int       // max records returned, newest first; <=0 => DefaultHistoryLimit
 }
 
-func (o HistoryOptions) normalize() HistoryOptions {
+// Normalize returns a copy with Limit defaulted and capped.
+func (o HistoryOptions) Normalize() HistoryOptions {
 	if o.Limit <= 0 {
 		o.Limit = DefaultHistoryLimit
 	}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/foreveryouyou/agcron/jobstore"
 )
 
 func TestSchemaDefaultPrefix(t *testing.T) {
@@ -85,6 +87,25 @@ func TestSchemaHistoryPartitionedByMonth(t *testing.T) {
 	}
 	if strings.Contains(hist, "PRIMARY KEY") {
 		t.Fatal("history table must not define a primary key")
+	}
+}
+
+func TestHistoryOptionsNormalize(t *testing.T) {
+	if got := (jobstore.HistoryOptions{}).Normalize().Limit; got != jobstore.DefaultHistoryLimit {
+		t.Fatalf("zero limit = %d, want %d", got, jobstore.DefaultHistoryLimit)
+	}
+	if got := (jobstore.HistoryOptions{Limit: -5}).Normalize().Limit; got != jobstore.DefaultHistoryLimit {
+		t.Fatalf("negative limit = %d, want %d", got, jobstore.DefaultHistoryLimit)
+	}
+	if got := (jobstore.HistoryOptions{Limit: 100000}).Normalize().Limit; got != jobstore.MaxHistoryLimit {
+		t.Fatalf("huge limit = %d, want %d", got, jobstore.MaxHistoryLimit)
+	}
+}
+
+func TestExecutionHistoryRejectsInvalidPrefix(t *testing.T) {
+	s := New(nil, WithPrefix("bad;DROP TABLE x;"))
+	if _, err := s.ExecutionHistory(context.Background(), "job-1", jobstore.HistoryOptions{}); err == nil {
+		t.Fatal("invalid prefix must fail before any SQL runs")
 	}
 }
 
